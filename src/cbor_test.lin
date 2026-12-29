@@ -579,3 +579,100 @@ fun TestConcurrentCborRaceStress(t: ^testing.Test) {
 	}
 	t.Assert(allOk)
 }
+
+@Test
+fun TestStreamingCborReaderWriterAndDeterministicInto(t: ^testing.Test) {
+	// CborWriter.Into writes directly into caller buffer without CborValue AST allocation.
+	let dst: List[U8] = List[U8].WithCapacity(256)
+	var w = CborWriter.Into(dst)
+	w.WriteMapHeader(7)
+	t.AssertOk(w.WriteText("id"))
+	w.WriteUnsigned(123456789u64)
+	t.AssertOk(w.WriteText("neg"))
+	t.AssertOk(w.WriteNegInt(-42))
+	t.AssertOk(w.WriteText("active"))
+	w.WriteBool(true)
+	t.AssertOk(w.WriteText("score"))
+	w.WriteFloat(98.75)
+	t.AssertOk(w.WriteText("raw"))
+	t.AssertOk(w.WriteBytesSlice(b"\xDE\xAD\xBE\xEF"))
+	t.AssertOk(w.WriteText("tag"))
+	w.WriteTag(1u64)
+	w.WriteUnsigned(1700000000u64)
+	t.AssertOk(w.WriteText("list"))
+	w.WriteArrayHeader(3)
+	w.WriteNull()
+	w.WriteUndefined()
+	t.AssertOk(w.WriteText("ascii-fast-path-and-utf8-日本語"))
+
+	t.Equal(dst.Len(), w.Len())
+	t.Assert(w.AsSlice() == dst.AsSlice())
+
+	// CborReader streams every field zero-copy without AST allocation.
+	var r = CborReader.FromSlice(w.AsSlice())
+	t.Assert(t.AssertOk(r.PeekKind()) == .Map)
+	t.Equal(t.AssertOk(r.ReadMapHeader()), .Some(7))
+
+	t.Assert(t.AssertOk(r.ReadTextSlice()) == b"id")
+	t.Equal(t.AssertOk(r.ReadUnsigned()), 123456789u64)
+
+	t.Assert(t.AssertOk(r.ReadTextSlice()) == b"neg")
+	t.Equal(t.AssertOk(r.ReadInt()), -42)
+
+	t.Assert(t.AssertOk(r.ReadTextSlice()) == b"active")
+	t.Assert(t.AssertOk(r.ReadBool()))
+
+	t.Assert(t.AssertOk(r.ReadTextSlice()) == b"score")
+	t.Assert(t.AssertOk(r.ReadFloat()) == 98.75)
+
+	t.Assert(t.AssertOk(r.ReadTextSlice()) == b"raw")
+	t.Assert(t.AssertOk(r.ReadBytesSlice()) == b"\xDE\xAD\xBE\xEF")
+
+	t.Assert(t.AssertOk(r.ReadTextSlice()) == b"tag")
+	t.Equal(t.AssertOk(r.ReadTag()), 1u64)
+	t.Equal(t.AssertOk(r.ReadUnsigned()), 1700000000u64)
+
+	t.Assert(t.AssertOk(r.ReadTextSlice()) == b"list")
+	t.Equal(t.AssertOk(r.ReadArrayHeader()), .Some(3))
+	t.AssertOk(r.ReadNull())
+	t.AssertOk(r.ReadUndefined())
+	t.Equal(t.AssertOk(r.ReadText()), "ascii-fast-path-and-utf8-日本語")
+	t.Assert(r.IsEof())
+
+	// SkipValue skips entire nested structure cleanly without allocating.
+	var rSkip = CborReader.FromSlice(w.AsSlice())
+	t.AssertOk(rSkip.SkipValue())
+	t.Assert(rSkip.IsEof())
+
+	// CborReader.ReadValue matches top-level Decode.
+	var rVal = CborReader.FromSlice(w.AsSlice())
+	let v1 = t.AssertOk(rVal.ReadValue())
+	let v2 = t.AssertOk(Decode(w.AsSlice()))
+	t.Assert(ValueEquals(v1, v2))
+	t.Assert(rVal.IsEof())
+
+	// EncodeDeterministicInto matches EncodeDeterministic.
+	var detBuf = List[U8].WithCapacity(128)
+	t.AssertOk(EncodeDeterministicInto(v2, var detBuf))
+	let detRef = t.AssertOk(EncodeDeterministic(v2))
+	t.Assert(detBuf.AsSlice() == detRef.AsSlice())
+
+	// Strict canonical mode rejects non-shortest integer in CborReader.
+	let nonCanon: List[U8] = [0x18u8, 0x05u8]
+	var rStrict = CborReader.FromSliceWithOptions(nonCanon.AsSlice(), DecodeOptions.Deterministic())
+	match rStrict.ReadUnsigned() {
+		.Err(e) => t.Equal(e.kind, .NonCanonical)
+		.Ok(_) => t.Fail("strict CborReader must reject non-canonical int")
+	}
+
+	// Indefinite array streaming via ReadArrayHeader -> .None + TryReadBreak.
+	let indef: List[U8] = [0x9Fu8, 0x01u8, 0x02u8, 0xFFu8]
+	var rIndef = CborReader.FromSlice(indef.AsSlice())
+	t.Equal(t.AssertOk(rIndef.ReadArrayHeader()), .None)
+	var sum: U64 = 0u64
+	for !rIndef.TryReadBreak() {
+		sum += t.AssertOk(rIndef.ReadUnsigned())
+	}
+	t.Equal(sum, 3u64)
+	t.Assert(rIndef.IsEof())
+}

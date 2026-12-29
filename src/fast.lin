@@ -1,0 +1,233 @@
+//! `@NoGC` hot-path primitives for RFC 8949 CBOR (SWAR ASCII+UTF-8 validation and argument decoding).
+@file:NoGC
+
+import core.mem
+
+const CBOR_ARG_ERR_EOF: I64 = -1
+const CBOR_ARG_ERR_NONCANONICAL: I64 = -2
+const CBOR_ARG_ERR_RESERVED: I64 = -3
+
+@When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64) {
+	@Inline
+	unsafe fun ReadU64UnalignedPtr(p: *U8) -> U64 {
+		unsafe {
+			mem.ReadUnaligned[U64](p as *U64)
+		}
+	}
+}
+
+@When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64) {
+	@Inline
+	unsafe fun ReadU64UnalignedPtr(p: *U8) -> U64 {
+		unsafe {
+			(p[0] as U64) | ((p[1] as U64) << 8u64) | ((p[2] as U64) << 16u64) |
+				((p[3] as U64) << 24u64) | ((p[4] as U64) << 32u64) | ((p[5] as U64) << 40u64) |
+				((p[6] as U64) << 48u64) | ((p[7] as U64) << 56u64)
+		}
+	}
+}
+
+/// Strict RFC 3629 UTF-8 validation in `@NoGC` mode with 8-byte SWAR ASCII fast-path.
+fun IsValidUtf8NoGC(data: Slice[U8]) -> Bool {
+	let n = data.Len()
+	if n == 0 {
+		return true
+	}
+	fixed (data) {
+		// SAFETY: All reads are bounded by `0 <= i < n == data.Len()` and pinned by `fixed`.
+		unsafe {
+			let p = data.AsPtr()
+			var i: I64 = 0
+			for i < n {
+				for n - i >= 8 {
+					let w = ReadU64UnalignedPtr(p + i)
+					if (w & 0x8080808080808080u64) != 0u64 {
+						break
+					}
+					i += 8
+				}
+				if i >= n {
+					return true
+				}
+				let b0 = p[i] as I64
+				if b0 < 0x80 {
+					i += 1
+				} else if b0 >= 0xC2 && b0 <= 0xDF {
+					if n - i < 2 {
+						return false
+					}
+					if ((p[i + 1] as I64) & 0xC0) != 0x80 {
+						return false
+					}
+					i += 2
+				} else if b0 >= 0xE0 && b0 <= 0xEF {
+					if n - i < 3 {
+						return false
+					}
+					let b1 = p[i + 1] as I64
+					let b2 = p[i + 2] as I64
+					if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 {
+						return false
+					}
+					if b0 == 0xE0 && b1 < 0xA0 {
+						return false
+					}
+					if b0 == 0xED && b1 >= 0xA0 {
+						return false
+					}
+					i += 3
+				} else if b0 >= 0xF0 && b0 <= 0xF4 {
+					if n - i < 4 {
+						return false
+					}
+					let b1 = p[i + 1] as I64
+					let b2 = p[i + 2] as I64
+					let b3 = p[i + 3] as I64
+					if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
+						return false
+					}
+					if b0 == 0xF0 && b1 < 0x90 {
+						return false
+					}
+					if b0 == 0xF4 && b1 >= 0x90 {
+						return false
+					}
+					i += 4
+				} else {
+					return false
+				}
+			}
+		}
+	}
+	true
+}
+
+/// Decodes a CBOR additional-info argument in `@NoGC` mode with optional canonical-width check.
+///
+/// Returns `.(argValue, nextPos)` on success, or `.(0, CBOR_ARG_ERR_*)` on error.
+@Inline
+fun ReadArgNoGC(data: Slice[U8], pos: I64, ai: U8, strictCanonical: Bool) -> struct(U64, I64) {
+	if ai < 24u8 {
+		return .(ai as U64, pos)
+	}
+	let rem = data.Len() - pos
+	fixed (data) {
+		unsafe {
+			let p = data.AsPtr() + pos
+			if ai == 24u8 {
+				if rem < 1 {
+					return .(0u64, CBOR_ARG_ERR_EOF)
+				}
+				let v = p[0] as U64
+				if strictCanonical && v < 24u64 {
+					return .(0u64, CBOR_ARG_ERR_NONCANONICAL)
+				}
+				return .(v, pos + 1)
+			}
+			if ai == 25u8 {
+				if rem < 2 {
+					return .(0u64, CBOR_ARG_ERR_EOF)
+				}
+				let v = ((p[0] as U64) << 8u64) | (p[1] as U64)
+				if strictCanonical && v <= 0xFFu64 {
+					return .(0u64, CBOR_ARG_ERR_NONCANONICAL)
+				}
+				return .(v, pos + 2)
+			}
+			if ai == 26u8 {
+				if rem < 4 {
+					return .(0u64, CBOR_ARG_ERR_EOF)
+				}
+				let v = ((p[0] as U64) << 24u64) | ((p[1] as U64) << 16u64) | ((p[2] as U64) << 8u64) | (p[3] as U64)
+				if strictCanonical && v <= 0xFFFFu64 {
+					return .(0u64, CBOR_ARG_ERR_NONCANONICAL)
+				}
+				return .(v, pos + 4)
+			}
+			if ai == 27u8 {
+				if rem < 8 {
+					return .(0u64, CBOR_ARG_ERR_EOF)
+				}
+				let hi = ((p[0] as U64) << 24u64) | ((p[1] as U64) << 16u64) | ((p[2] as U64) << 8u64) | (p[3] as U64)
+				let lo = ((p[4] as U64) << 24u64) | ((p[5] as U64) << 16u64) | ((p[6] as U64) << 8u64) | (p[7] as U64)
+				let v = (hi << 32u64) | lo
+				if strictCanonical && v <= 0xFFFFFFFFu64 {
+					return .(0u64, CBOR_ARG_ERR_NONCANONICAL)
+				}
+				return .(v, pos + 8)
+			}
+		}
+	}
+	.(0u64, CBOR_ARG_ERR_RESERVED)
+}
+
+@Inline
+fun ReadU16BENoGC(data: Slice[U8], pos: I64) -> U16 {
+	fixed (data) {
+		unsafe {
+			let p = data.AsPtr() + pos
+			((p[0] as U16) << 8u16) | (p[1] as U16)
+		}
+	}
+}
+
+@Inline
+fun ReadU32BENoGC(data: Slice[U8], pos: I64) -> U32 {
+	fixed (data) {
+		unsafe {
+			let p = data.AsPtr() + pos
+			((p[0] as U32) << 24u32) | ((p[1] as U32) << 16u32) | ((p[2] as U32) << 8u32) | (p[3] as U32)
+		}
+	}
+}
+
+@Inline
+fun ReadU64BENoGC(data: Slice[U8], pos: I64) -> U64 {
+	fixed (data) {
+		unsafe {
+			let p = data.AsPtr() + pos
+			let hi = ((p[0] as U64) << 24u64) | ((p[1] as U64) << 16u64) | ((p[2] as U64) << 8u64) | (p[3] as U64)
+			let lo = ((p[4] as U64) << 24u64) | ((p[5] as U64) << 16u64) | ((p[6] as U64) << 8u64) | (p[7] as U64)
+			(hi << 32u64) | lo
+		}
+	}
+}
+
+/// Encodes a CBOR `(major, arg)` header into stack buffer `buf[0..9]` and returns byte length (`1..9`).
+@Inline
+fun EncodeMajorArgBuf(var buf: Array[U8, 9], major: U8, arg: U64) -> I64 {
+	let prefix = major << 5u8
+	if arg < 24u64 {
+		buf[0] = prefix | (arg as U8)
+		return 1
+	}
+	if arg <= 0xFFu64 {
+		buf[0] = prefix | 24u8
+		buf[1] = arg as U8
+		return 2
+	}
+	if arg <= 0xFFFFu64 {
+		buf[0] = prefix | 25u8
+		buf[1] = ((arg >> 8u64) & 0xFFu64) as U8
+		buf[2] = (arg & 0xFFu64) as U8
+		return 3
+	}
+	if arg <= 0xFFFFFFFFu64 {
+		buf[0] = prefix | 26u8
+		buf[1] = ((arg >> 24u64) & 0xFFu64) as U8
+		buf[2] = ((arg >> 16u64) & 0xFFu64) as U8
+		buf[3] = ((arg >> 8u64) & 0xFFu64) as U8
+		buf[4] = (arg & 0xFFu64) as U8
+		return 5
+	}
+	buf[0] = prefix | 27u8
+	buf[1] = ((arg >> 56u64) & 0xFFu64) as U8
+	buf[2] = ((arg >> 48u64) & 0xFFu64) as U8
+	buf[3] = ((arg >> 40u64) & 0xFFu64) as U8
+	buf[4] = ((arg >> 32u64) & 0xFFu64) as U8
+	buf[5] = ((arg >> 24u64) & 0xFFu64) as U8
+	buf[6] = ((arg >> 16u64) & 0xFFu64) as U8
+	buf[7] = ((arg >> 8u64) & 0xFFu64) as U8
+	buf[8] = (arg & 0xFFu64) as U8
+	9
+}
