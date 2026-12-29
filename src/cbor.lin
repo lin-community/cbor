@@ -269,6 +269,43 @@ struct EncodedMapItem {
 	valBytes: List[U8]
 }
 
+fun MergeSortMapItems(var items: List[EncodedMapItem], var scratch: List[EncodedMapItem], lo: I64, hi: I64) {
+	if hi - lo <= 1 {
+		return
+	}
+	let mid = lo + (hi - lo) / 2
+	MergeSortMapItems(var items, var scratch, lo, mid)
+	MergeSortMapItems(var items, var scratch, mid, hi)
+	var i = lo
+	var j = mid
+	var k = lo
+	for i < mid && j < hi {
+		if CompareBytesLex(items[i].keyBytes.AsSlice(), items[j].keyBytes.AsSlice()) <= 0 {
+			scratch[k] = items[i]
+			i += 1
+		} else {
+			scratch[k] = items[j]
+			j += 1
+		}
+		k += 1
+	}
+	for i < mid {
+		scratch[k] = items[i]
+		i += 1
+		k += 1
+	}
+	for j < hi {
+		scratch[k] = items[j]
+		j += 1
+		k += 1
+	}
+	var p = lo
+	for p < hi {
+		items[p] = scratch[p]
+		p += 1
+	}
+}
+
 fun EncodeValueRec(
 	val: CborValue,
 	var out: List[U8],
@@ -329,7 +366,7 @@ fun EncodeValueRec(
 					i += 1
 				}
 			} else {
-				let encoded = List[EncodedMapItem].WithCapacity(entries.Len())
+				var encoded = List[EncodedMapItem].WithCapacity(entries.Len())
 				var i: I64 = 0
 				for i < entries.Len() {
 					var kb = List[U8].WithCapacity(16)
@@ -339,17 +376,15 @@ fun EncodeValueRec(
 					encoded.Push(EncodedMapItem{ keyBytes: kb; valBytes: vb })
 					i += 1
 				}
-				// Insertion sort by RFC 8949 §4.2.1 bytewise lexicographic order of encoded keys.
-				i = 1
-				for i < encoded.Len() {
-					let cur = encoded[i]
-					var j = i - 1
-					for j >= 0 && CompareBytesLex(encoded[j].keyBytes.AsSlice(), cur.keyBytes.AsSlice()) > 0 {
-						encoded[j + 1] = encoded[j]
-						j -= 1
+				// Merge sort by RFC 8949 §4.2.1 bytewise lexicographic order of encoded keys (O(n log n)).
+				if encoded.Len() > 1 {
+					var scratch = List[EncodedMapItem].WithCapacity(encoded.Len())
+					i = 0
+					for i < encoded.Len() {
+						scratch.Push(encoded[i])
+						i += 1
 					}
-					encoded[j + 1] = cur
-					i += 1
+					MergeSortMapItems(var encoded, var scratch, 0, encoded.Len())
 				}
 				// Reject duplicate keys after sorting.
 				i = 1
@@ -513,6 +548,10 @@ def Decoder {
 			if ib == 0xFFu8 {
 				return .Ok(acc)
 			}
+			if self.items >= self.opts.maxItems {
+				return .Err(NewError(.ItemLimitExceeded, "cbor: indefinite string chunk count exceeds maxItems"))
+			}
+			self.items += 1
 			let cm = ib >> 5u8
 			let cai = ib & 0x1Fu8
 			if cm != expectedMajor || cai == 31u8 {
@@ -610,6 +649,9 @@ def Decoder {
 				if self.opts.maxItems - self.items < count {
 					return .Err(NewError(.ItemLimitExceeded, "cbor: array length exceeds remaining item budget"))
 				}
+				if count > self.data.Len() - self.pos {
+					return .Err(NewError(.UnexpectedEof, "cbor: truncated array payload"))
+				}
 				let capHint = if count < 256 { count } else { 256 }
 				let arr = List[CborValue].WithCapacity(capHint)
 				var i: I64 = 0
@@ -639,7 +681,13 @@ def Decoder {
 						let k = try self.DecodeItem(depth + 1)
 						let keySlice = self.data[keyStart..self.pos]
 						if checkKeys {
-							try CheckMapKeyOrderAndDup(seenKeys.AsSlice(), keySlice, self.opts.strictCanonical)
+							try CheckMapKeyOrderAndDup(
+								seenKeys.AsSlice(),
+								entries.AsSlice(),
+								keySlice,
+								k,
+								self.opts.strictCanonical,
+							)
 							seenKeys.Push(keySlice)
 						}
 						let v = try self.DecodeItem(depth + 1)
@@ -655,6 +703,9 @@ def Decoder {
 				if (self.opts.maxItems - self.items) / 2 < count {
 					return .Err(NewError(.ItemLimitExceeded, "cbor: map length exceeds remaining item budget"))
 				}
+				if count > (self.data.Len() - self.pos) / 2 {
+					return .Err(NewError(.UnexpectedEof, "cbor: truncated map payload"))
+				}
 				let capHint = if count < 256 { count } else { 256 }
 				let entries = List[CborMapEntry].WithCapacity(capHint)
 				let seenKeys = List[Slice[U8]].WithCapacity(if checkKeys { capHint } else { 0 })
@@ -664,7 +715,13 @@ def Decoder {
 					let k = try self.DecodeItem(depth + 1)
 					let keySlice = self.data[keyStart..self.pos]
 					if checkKeys {
-						try CheckMapKeyOrderAndDup(seenKeys.AsSlice(), keySlice, self.opts.strictCanonical)
+						try CheckMapKeyOrderAndDup(
+							seenKeys.AsSlice(),
+							entries.AsSlice(),
+							keySlice,
+							k,
+							self.opts.strictCanonical,
+						)
 						seenKeys.Push(keySlice)
 					}
 					let v = try self.DecodeItem(depth + 1)
@@ -751,6 +808,8 @@ def Decoder {
 						}
 					}
 					.Ok(.Float(f))
+				} else if ai == 28u8 || ai == 29u8 || ai == 30u8 {
+					.Err(NewError(.InvalidHeader, "cbor: reserved additional info"))
 				} else if ai == 31u8 {
 					.Err(NewError(.InvalidIndefinite, "cbor: unexpected break code"))
 				} else {
@@ -762,7 +821,13 @@ def Decoder {
 	}
 }
 
-fun CheckMapKeyOrderAndDup(seen: Slice[Slice[U8]], keySlice: Slice[U8], strictSorted: Bool) -> Unit ! CborError {
+fun CheckMapKeyOrderAndDup(
+	seen: Slice[Slice[U8]],
+	entries: Slice[CborMapEntry],
+	keySlice: Slice[U8],
+	keyVal: CborValue,
+	strictSorted: Bool,
+) -> Unit ! CborError {
 	if strictSorted && seen.Len() > 0 {
 		let cmp = CompareBytesLex(seen[seen.Len() - 1], keySlice)
 		if cmp == 0 {
@@ -774,7 +839,7 @@ fun CheckMapKeyOrderAndDup(seen: Slice[Slice[U8]], keySlice: Slice[U8], strictSo
 	} else {
 		var i: I64 = 0
 		for i < seen.Len() {
-			if BytesEqualSlice(seen[i], keySlice) {
+			if BytesEqualSlice(seen[i], keySlice) || ValueEquals(entries[i].key, keyVal) {
 				return .Err(NewError(.DuplicateMapKey, "cbor: duplicate map key"))
 			}
 			i += 1

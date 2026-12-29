@@ -305,3 +305,277 @@ fun TestAdversarialMalformedAndLimits(t: ^testing.Test) {
 	// Unterminated indefinite array
 	t.Assert(IsErrKind(Decode(HexToBytes("9f0102").AsSlice()), .UnexpectedEof))
 }
+
+@Test
+fun TestRfc8949AppendixAExtendedFloatsTagsAndStrings(t: ^testing.Test) {
+	// Additional RFC 8949 Appendix A official golden vectors
+	AssertRoundTripHex(t, "1b7fffffffffffffff", .Unsigned(0x7FFFFFFFFFFFFFFFu64))
+	AssertRoundTripHex(t, "3a000f423f", .NegInt(-1000000))
+	AssertRoundTripHex(t, "3b000000e8d4a50fff", .NegInt(-1000000000000))
+
+	// IEEE 754 half/single/double: subnormals, normal bounds, negatives, infinities, canonical NaN
+	AssertRoundTripHex(t, "f90400", .Float(F16.FromBits(0x0400u16) as F64)) // 6.103515625e-5
+	AssertRoundTripHex(t, "f903ff", .Float(F16.FromBits(0x03FFu16) as F64)) // largest f16 subnormal
+	AssertRoundTripHex(t, "f9c400", .Float(-4.0))
+	AssertRoundTripHex(t, "f97e00", .Float(F16.FromBits(0x7E00u16) as F64)) // canonical quiet NaN
+	AssertRoundTripHex(t, "fa7f7fffff", .Float(F32.FromBits(0x7F7FFFFFu32) as F64)) // 3.4028234663852886e+38
+	AssertRoundTripHex(t, "fb7e37e43c8800759c", .Float(1.0e+300))
+	AssertRoundTripHex(t, "fbc010666666666666", .Float(-4.1))
+
+	// Non-preferred float32/64 encodings decode in lenient mode, fail in deterministic mode
+	let nonPreferredFloats: Slice[String] = [
+		"fa7f800000", "faff800000", "fa7fc00000", "fb7ff0000000000000", "fbfff0000000000000",
+		"fb7ff8000000000000", "fb8000000000000000", "fa3f800000", "f97e01",
+	]
+	// f32 +Inf
+	// f32 -Inf
+	// f32 NaN
+	// f64 +Inf
+	// f64 -Inf
+	// f64 NaN
+	// f64 -0.0
+	// f32 1.0
+	// non-canonical f16 NaN payload
+	for hex in nonPreferredFloats {
+		let raw = HexToBytes(hex)
+		match Decode(raw.AsSlice()) {
+			.Ok(v) => match v {
+				.Float(_) => {}
+				_ => t.Assert(false)
+			}
+			.Err(_) => t.Assert(false)
+		}
+		t.Assert(IsErrKind(DecodeDeterministic(raw.AsSlice()), .NonCanonical))
+	}
+
+	// RFC 8949 Appendix A strings (escapes & 4-byte UTF-8 U+10151)
+	AssertRoundTripHex(t, "62225c", .Text(#""\"#))
+	AssertRoundTripHex(t, "64f0908591", .Text("𐅑"))
+
+	// RFC 8949 Appendix A tags (Tag 0 RFC3339, Tag 32 URI, Tag 24 embedded CBOR)
+	AssertRoundTripHex(t, "c074323031332d30332d32315432303a30343a30305a", NewTag(0u64, .Text("2013-03-21T20:04:00Z")))
+	AssertRoundTripHex(
+		t,
+		"d82076687474703a2f2f7777772e6578616d706c652e636f6d",
+		NewTag(32u64, .Text("http://www.example.com")),
+	)
+	AssertRoundTripHex(t, "d818456449455446", NewTag(24u64, .Bytes([0x64u8, 0x49u8, 0x45u8, 0x54u8, 0x46u8])))
+
+	// Empty indefinite items & indefinite map
+	match Decode(HexToBytes("5fff").AsSlice()) {
+		.Ok(v) => t.Assert(ValueEquals(v, .Bytes([])))
+		.Err(_) => t.Assert(false)
+	}
+	match Decode(HexToBytes("7fff").AsSlice()) {
+		.Ok(v) => t.Assert(ValueEquals(v, .Text("")))
+		.Err(_) => t.Assert(false)
+	}
+	match Decode(HexToBytes("9fff").AsSlice()) {
+		.Ok(v) => t.Assert(ValueEquals(v, .Array([])))
+		.Err(_) => t.Assert(false)
+	}
+	match Decode(HexToBytes("bfff").AsSlice()) {
+		.Ok(v) => t.Assert(ValueEquals(v, .Map([])))
+		.Err(_) => t.Assert(false)
+	}
+	match Decode(HexToBytes("bf61610161629f0203ffff").AsSlice()) {
+		.Ok(v) => t.Assert(ValueEquals(v, .Map([
+			CborMapEntry{ key: .Text("a"); val: .Unsigned(1u64) },
+			CborMapEntry{ key: .Text("b"); val: .Array([.Unsigned(2u64), .Unsigned(3u64)]) },
+		])))
+		.Err(_) => t.Assert(false)
+	}
+}
+
+@Test
+fun TestSecurityDosHardeningAndCanonicalTorture(t: ^testing.Test) {
+	// 1. Overlong / non-canonical encodings across all major types rejected in deterministic mode
+	let overlong: Slice[String] = [
+		"1800", "1817", "1900ff", "1a0000ffff", "1b00000000ffffffff", "3800", "5800", "7800",
+		"9800", "b800", "d80000",
+	]
+	for hex in overlong {
+		t.Assert(IsErrKind(DecodeDeterministic(HexToBytes(hex).AsSlice()), .NonCanonical))
+	}
+
+	// 2. Declared 1 GiB / 4 GiB / U64.Max length prefixes rejected BEFORE allocating
+	t.Assert(IsErrKind(Decode(HexToBytes("5a40000000").AsSlice()), .SizeLimitExceeded))
+	t.Assert(IsErrKind(Decode(HexToBytes("7a40000000").AsSlice()), .SizeLimitExceeded))
+	t.Assert(IsErrKind(Decode(HexToBytes("5b0000000040000000").AsSlice()), .SizeLimitExceeded))
+	t.Assert(IsErrKind(Decode(HexToBytes("5bffffffffffffffff").AsSlice()), .SizeLimitExceeded))
+	t.Assert(IsErrKind(Decode(HexToBytes("9a40000000").AsSlice()), .ItemLimitExceeded))
+	t.Assert(IsErrKind(Decode(HexToBytes("ba40000000").AsSlice()), .ItemLimitExceeded))
+
+	// Even if maxBytes is raised to 2 GiB, truncated 1 GiB declaration MUST fail with UnexpectedEof before allocating
+	var hugeOpts = DecodeOptions.Default()
+	hugeOpts.maxBytes = 2147483648
+	t.Assert(IsErrKind(DecodeWithOptions(HexToBytes("5a40000000").AsSlice(), hugeOpts), .UnexpectedEof))
+	t.Assert(IsErrKind(DecodeWithOptions(HexToBytes("7a40000000").AsSlice(), hugeOpts), .UnexpectedEof))
+	t.Assert(IsErrKind(DecodeWithOptions(HexToBytes("992710").AsSlice(), hugeOpts), .UnexpectedEof))
+	t.Assert(IsErrKind(DecodeWithOptions(HexToBytes("b92710").AsSlice(), hugeOpts), .UnexpectedEof))
+
+	// 3. Indefinite empty-chunk flood blocked by maxItems (no infinite CPU / item-budget bypass)
+	let chunkFlood = List[U8].WithCapacity(150)
+	chunkFlood.Push(0x5Fu8)
+	var i: I64 = 0
+	for i < 120 {
+		chunkFlood.Push(0x40u8)
+		i += 1
+	}
+	chunkFlood.Push(0xFFu8)
+	var smallOpts = DecodeOptions.Default()
+	smallOpts.maxItems = 64
+	t.Assert(IsErrKind(DecodeWithOptions(chunkFlood.AsSlice(), smallOpts), .ItemLimitExceeded))
+
+	// 4. Split UTF-8 across indefinite text chunks & nested indefinite byte strings rejected
+	t.Assert(IsErrKind(Decode(HexToBytes("7f61c361bcff").AsSlice()), .InvalidUtf8))
+	t.Assert(IsErrKind(Decode(HexToBytes("5f5f40ffff").AsSlice()), .InvalidIndefinite))
+
+	// 5. Stray break 0xFF in every illegal context
+	t.Assert(IsErrKind(Decode(HexToBytes("ff").AsSlice()), .InvalidIndefinite))
+	t.Assert(IsErrKind(Decode(HexToBytes("81ff").AsSlice()), .InvalidIndefinite))
+	t.Assert(IsErrKind(Decode(HexToBytes("a101ff").AsSlice()), .InvalidIndefinite))
+	t.Assert(IsErrKind(Decode(HexToBytes("c0ff").AsSlice()), .InvalidIndefinite))
+	t.Assert(IsErrKind(Decode(HexToBytes("00ff").AsSlice()), .TrailingBytes))
+
+	// 6. Reserved additional info 28..30 & invalid ai=31 for major 0/1/6
+	let reserved: Slice[String] = ["1e", "1f", "3c", "3f", "dc", "df", "fc", "fd", "fe"]
+	for hex in reserved {
+		t.Assert(IsErrKind(Decode(HexToBytes(hex).AsSlice()), .InvalidHeader))
+	}
+
+	// 7. Excessive nesting depth across arrays, indefinite arrays, maps, and tags (>64 / >128)
+	var opts64 = DecodeOptions.Default()
+	opts64.maxDepth = 64
+	let deepTags = List[U8].WithCapacity(70)
+	let deepIndef = List[U8].WithCapacity(140)
+	i = 0
+	for i < 66 {
+		deepTags.Push(0xC0u8)
+		deepIndef.Push(0x9Fu8)
+		i += 1
+	}
+	deepTags.Push(0x00u8)
+	deepIndef.Push(0x00u8)
+	i = 0
+	for i < 66 {
+		deepIndef.Push(0xFFu8)
+		i += 1
+	}
+	t.Assert(IsErrKind(DecodeWithOptions(deepTags.AsSlice(), opts64), .DepthLimitExceeded))
+	t.Assert(IsErrKind(DecodeWithOptions(deepIndef.AsSlice(), opts64), .DepthLimitExceeded))
+
+	var opts128 = DecodeOptions.Default()
+	opts128.maxDepth = 128
+	let deep130 = List[U8].WithCapacity(135)
+	i = 0
+	for i < 130 {
+		deep130.Push(0x81u8)
+		i += 1
+	}
+	deep130.Push(0x00u8)
+	t.Assert(IsErrKind(DecodeWithOptions(deep130.AsSlice(), opts128), .DepthLimitExceeded))
+
+	// 8. Semantic duplicate map key detection when rejectDuplicateMapKeys=true (01 vs 1801)
+	var dupOpts = DecodeOptions.Default()
+	dupOpts.rejectDuplicateMapKeys = true
+	t.Assert(IsErrKind(DecodeWithOptions(HexToBytes("a20100180101").AsSlice(), dupOpts), .DuplicateMapKey))
+
+	// 9. Exhaustive invalid UTF-8 in text strings
+	let badUtf8: Slice[String] = [
+		"62c080", "63e080af", "63edbfbf", "64f08080af", "64f4908080", "62e282", "63f09f98",
+	]
+	// overlong NUL
+	// overlong 3-byte
+	// surrogate U+DFFF
+	// overlong 4-byte
+	// > U+10FFFF
+	// truncated 3-byte
+	// truncated 4-byte
+	for hex in badUtf8 {
+		t.Assert(IsErrKind(Decode(HexToBytes(hex).AsSlice()), .InvalidUtf8))
+	}
+}
+
+fun CborRaceWorker(sharedWire: List[U8], expectedHash: U64, iters: I64) -> Bool {
+	let badBomb = HexToBytes("5a40000000")
+	let badUtf8 = HexToBytes("63eda080")
+	var ok = true
+	var i: I64 = 0
+	for i < iters {
+		match DecodeDeterministic(sharedWire.AsSlice()) {
+			.Ok(val) => {
+				if CborHash64(val) != expectedHash {
+					ok = false
+				}
+				if i % 10 == 0 {
+					match EncodeDeterministic(val) {
+						.Ok(re) => {
+							if re.Len() != sharedWire.Len() {
+								ok = false
+							}
+						}
+						.Err(_) => {
+							ok = false
+						}
+					}
+				}
+			}
+			.Err(_) => {
+				ok = false
+			}
+		}
+		if i % 15 == 0 {
+			if !IsErrKind(Decode(badBomb.AsSlice()), .SizeLimitExceeded) {
+				ok = false
+			}
+			if !IsErrKind(Decode(badUtf8.AsSlice()), .InvalidUtf8) {
+				ok = false
+			}
+		}
+		i += 1
+	}
+	ok
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestConcurrentCborRaceStress(t: ^testing.Test) {
+	let entries = List[CborMapEntry].WithCapacity(16)
+	var i: I64 = 0
+	for i < 16 {
+		entries.Push(CborMapEntry{
+			key: .Text("k_" + i.ToString())
+			val: .Array([.Unsigned(i as U64), .NegInt(-(i + 1)), .Float(1.5 + i as F64)])
+		})
+		i += 1
+	}
+	let doc = CborValue.Map(entries)
+	let wire = match EncodeDeterministic(doc) {
+		.Ok(w) => w
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	let expectedHash = match DecodeDeterministic(wire.AsSlice()) {
+		.Ok(v) => CborHash64(v)
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	let tasks: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 8 {
+		tasks.Push(spawn CborRaceWorker(wire, expectedHash, 150))
+		w += 1
+	}
+	var allOk = true
+	for task in tasks {
+		if !task.Join() {
+			allOk = false
+		}
+	}
+	t.Assert(allOk)
+}

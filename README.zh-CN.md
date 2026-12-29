@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-纯 Lin 零外部依赖 **RFC 8949 CBOR** 编解码库（`0.1.0`，`lin >= 0.22.0`），内置确定性规范编码、严格 UTF-8 校验与防炸弹硬边界，适用于 COSE / WebAuthn / Passkey / FIDO2 与跨端协议通信。
+纯 Lin 零外部依赖 **RFC 8949 CBOR** 编解码库（`0.1.1`，`lin >= 0.22.0`），内置确定性规范编码、严格 UTF-8 校验与防炸弹硬边界，适用于 COSE / WebAuthn / Passkey / FIDO2 与跨端协议通信。
 
 ## 核心特性
 
