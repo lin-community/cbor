@@ -1,5 +1,7 @@
 # cbor
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin, zero-dependency **RFC 8949 CBOR** codec (`0.1.0`), built for `lin >= 0.22.0` with strict safety limits and deterministic encoding (ready for COSE / WebAuthn / Passkey / FIDO2 and embedded messaging).
 
 ## Features
