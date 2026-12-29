@@ -1,0 +1,119 @@
+//! Error types and safety limit constants for the RFC 8949 CBOR codec.
+
+pub const MAX_CBOR_DEPTH: I64 = 32
+pub const MAX_CBOR_ITEMS: I64 = 65536
+pub const MAX_CBOR_BYTES: I64 = 16777216 // 16 MiB
+
+pub enum CborErrorKind {
+	UnexpectedEof
+	TrailingBytes
+	InvalidHeader
+	InvalidUtf8
+	InvalidSimpleValue
+	InvalidIndefinite
+	NonCanonical
+	DuplicateMapKey
+	UnsortedMapKey
+	DepthLimitExceeded
+	ItemLimitExceeded
+	SizeLimitExceeded
+	IntegerOverflow
+	InvalidConfig
+}
+
+def CborErrorKind: Eq, ToString {
+	pub fun Eq(self, other: CborErrorKind) -> Bool {
+		match self {
+			.UnexpectedEof => match other {
+				.UnexpectedEof => true
+				_ => false
+			}
+			.TrailingBytes => match other {
+				.TrailingBytes => true
+				_ => false
+			}
+			.InvalidHeader => match other {
+				.InvalidHeader => true
+				_ => false
+			}
+			.InvalidUtf8 => match other {
+				.InvalidUtf8 => true
+				_ => false
+			}
+			.InvalidSimpleValue => match other {
+				.InvalidSimpleValue => true
+				_ => false
+			}
+			.InvalidIndefinite => match other {
+				.InvalidIndefinite => true
+				_ => false
+			}
+			.NonCanonical => match other {
+				.NonCanonical => true
+				_ => false
+			}
+			.DuplicateMapKey => match other {
+				.DuplicateMapKey => true
+				_ => false
+			}
+			.UnsortedMapKey => match other {
+				.UnsortedMapKey => true
+				_ => false
+			}
+			.DepthLimitExceeded => match other {
+				.DepthLimitExceeded => true
+				_ => false
+			}
+			.ItemLimitExceeded => match other {
+				.ItemLimitExceeded => true
+				_ => false
+			}
+			.SizeLimitExceeded => match other {
+				.SizeLimitExceeded => true
+				_ => false
+			}
+			.IntegerOverflow => match other {
+				.IntegerOverflow => true
+				_ => false
+			}
+			.InvalidConfig => match other {
+				.InvalidConfig => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.UnexpectedEof => "unexpected_eof"
+			.TrailingBytes => "trailing_bytes"
+			.InvalidHeader => "invalid_header"
+			.InvalidUtf8 => "invalid_utf8"
+			.InvalidSimpleValue => "invalid_simple_value"
+			.InvalidIndefinite => "invalid_indefinite"
+			.NonCanonical => "non_canonical"
+			.DuplicateMapKey => "duplicate_map_key"
+			.UnsortedMapKey => "unsorted_map_key"
+			.DepthLimitExceeded => "depth_limit_exceeded"
+			.ItemLimitExceeded => "item_limit_exceeded"
+			.SizeLimitExceeded => "size_limit_exceeded"
+			.IntegerOverflow => "integer_overflow"
+			.InvalidConfig => "invalid_config"
+		}
+	}
+}
+
+pub struct CborError {
+	pub kind: CborErrorKind
+	pub message: String
+}
+
+def CborError: ToString {
+	pub fun ToString(self) -> String {
+		self.kind.ToString() + ": " + self.message
+	}
+}
+
+pub fun NewError(kind: CborErrorKind, message: String) -> CborError {
+	CborError{ kind: kind; message: message }
+}

@@ -1,0 +1,109 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun MakeCoseKeyWire() -> List[U8] {
+	let x = List[U8].WithCapacity(32)
+	let y = List[U8].WithCapacity(32)
+	var i: I64 = 0
+	for i < 32 {
+		x.Push((i * 7 + 3) as U8)
+		y.Push((i * 11 + 5) as U8)
+		i += 1
+	}
+	let coseKey = CborValue.Map([
+		CborMapEntry{ key: .Unsigned(1u64); val: .Unsigned(2u64) },
+		CborMapEntry{ key: .Unsigned(3u64); val: .NegInt(-7) },
+		CborMapEntry{ key: .NegInt(-1); val: .Unsigned(1u64) },
+		CborMapEntry{ key: .NegInt(-2); val: .Bytes(x) },
+		CborMapEntry{ key: .NegInt(-3); val: .Bytes(y) },
+	])
+	match EncodeDeterministic(coseKey) {
+		.Ok(b) => b
+		.Err(_) => []
+	}
+}
+
+fun MakeMap64() -> CborValue {
+	let entries = List[CborMapEntry].WithCapacity(64)
+	var i: I64 = 0
+	for i < 64 {
+		entries.Push(CborMapEntry{
+			key: .Text("field_" + i.ToString())
+			val: .Unsigned((i * 31 + 7) as U64)
+		})
+		i += 1
+	}
+	.Map(entries)
+}
+
+fun MakeAttestation4KBWire() -> List[U8] {
+	let authData = List[U8].WithCapacity(2048)
+	let sig = List[U8].WithCapacity(1024)
+	let x5c = List[U8].WithCapacity(1024)
+	var i: I64 = 0
+	for i < 2048 {
+		authData.Push((i * 13 + 1) as U8)
+		i += 1
+	}
+	i = 0
+	for i < 1024 {
+		sig.Push((i * 17 + 3) as U8)
+		x5c.Push((i * 19 + 5) as U8)
+		i += 1
+	}
+	let att = CborValue.Map([
+		CborMapEntry{ key: .Text("fmt"); val: .Text("packed") },
+		CborMapEntry{ key: .Text("authData"); val: .Bytes(authData) },
+		CborMapEntry{
+			key: .Text("attStmt")
+			val: .Map([
+				CborMapEntry{ key: .Text("alg"); val: .NegInt(-7) },
+				CborMapEntry{ key: .Text("sig"); val: .Bytes(sig) },
+				CborMapEntry{ key: .Text("x5c"); val: .Array([.Bytes(x5c)]) },
+			])
+		},
+	])
+	match EncodeDeterministic(att) {
+		.Ok(b) => b
+		.Err(_) => []
+	}
+}
+
+@Bench
+fun BenchDecodeCoseKey(b: ^testing.Bench) {
+	let wire = MakeCoseKeyWire()
+	b.SetBytes(wire.Len())
+	b.Iter { =>
+		match DecodeDeterministic(wire.AsSlice()) {
+			.Ok(v) => b.Keep(CborHash64(v))
+			.Err(_) => panic "decode cose key failed"
+		}
+	}
+}
+
+@Bench
+fun BenchEncodeDecodeMap64(b: ^testing.Bench) {
+	let m = MakeMap64()
+	b.Iter { =>
+		match Encode(m) {
+			.Ok(wire) => match Decode(wire.AsSlice()) {
+				.Ok(v) => b.Keep(CborHash64(v))
+				.Err(_) => panic "decode map64 failed"
+			}
+			.Err(_) => panic "encode map64 failed"
+		}
+	}
+}
+
+@Bench
+fun BenchDecodeAttestation4KB(b: ^testing.Bench) {
+	let wire = MakeAttestation4KBWire()
+	b.SetBytes(wire.Len())
+	b.Iter { =>
+		match DecodeDeterministic(wire.AsSlice()) {
+			.Ok(v) => b.Keep(CborHash64(v))
+			.Err(_) => panic "decode attestation failed"
+		}
+	}
+}
