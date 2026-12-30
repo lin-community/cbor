@@ -9,6 +9,7 @@ const CBOR_ARG_ERR_RESERVED: I64 = -3
 
 @When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64) {
 	@Inline
+	// SAFETY: caller guarantees `p` is pinned and points to at least 8 readable bytes.
 	unsafe fun ReadU64UnalignedPtr(p: *U8) -> U64 {
 		unsafe {
 			mem.ReadUnaligned[U64](p as *U64)
@@ -18,6 +19,7 @@ const CBOR_ARG_ERR_RESERVED: I64 = -3
 
 @When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64) {
 	@Inline
+	// SAFETY: caller guarantees `p` is pinned and points to at least 8 readable bytes.
 	unsafe fun ReadU64UnalignedPtr(p: *U8) -> U64 {
 		unsafe {
 			(p[0] as U64) | ((p[1] as U64) << 8u64) | ((p[2] as U64) << 16u64) |
@@ -111,86 +113,72 @@ fun ReadArgNoGC(data: Slice[U8], pos: I64, ai: U8, strictCanonical: Bool) -> str
 		return .(ai as U64, pos)
 	}
 	let rem = data.Len() - pos
-	fixed (data) {
-		unsafe {
-			let p = data.AsPtr() + pos
-			if ai == 24u8 {
-				if rem < 1 {
-					return .(0u64, CBOR_ARG_ERR_EOF)
-				}
-				let v = p[0] as U64
-				if strictCanonical && v < 24u64 {
-					return .(0u64, CBOR_ARG_ERR_NONCANONICAL)
-				}
-				return .(v, pos + 1)
-			}
-			if ai == 25u8 {
-				if rem < 2 {
-					return .(0u64, CBOR_ARG_ERR_EOF)
-				}
-				let v = ((p[0] as U64) << 8u64) | (p[1] as U64)
-				if strictCanonical && v <= 0xFFu64 {
-					return .(0u64, CBOR_ARG_ERR_NONCANONICAL)
-				}
-				return .(v, pos + 2)
-			}
-			if ai == 26u8 {
-				if rem < 4 {
-					return .(0u64, CBOR_ARG_ERR_EOF)
-				}
-				let v = ((p[0] as U64) << 24u64) | ((p[1] as U64) << 16u64) | ((p[2] as U64) << 8u64) | (p[3] as U64)
-				if strictCanonical && v <= 0xFFFFu64 {
-					return .(0u64, CBOR_ARG_ERR_NONCANONICAL)
-				}
-				return .(v, pos + 4)
-			}
-			if ai == 27u8 {
-				if rem < 8 {
-					return .(0u64, CBOR_ARG_ERR_EOF)
-				}
-				let hi = ((p[0] as U64) << 24u64) | ((p[1] as U64) << 16u64) | ((p[2] as U64) << 8u64) | (p[3] as U64)
-				let lo = ((p[4] as U64) << 24u64) | ((p[5] as U64) << 16u64) | ((p[6] as U64) << 8u64) | (p[7] as U64)
-				let v = (hi << 32u64) | lo
-				if strictCanonical && v <= 0xFFFFFFFFu64 {
-					return .(0u64, CBOR_ARG_ERR_NONCANONICAL)
-				}
-				return .(v, pos + 8)
-			}
+	if ai == 24u8 {
+		if rem < 1 {
+			return .(0u64, CBOR_ARG_ERR_EOF)
 		}
+		let v = data[pos] as U64
+		if strictCanonical && v < 24u64 {
+			return .(0u64, CBOR_ARG_ERR_NONCANONICAL)
+		}
+		return .(v, pos + 1)
+	}
+	if ai == 25u8 {
+		if rem < 2 {
+			return .(0u64, CBOR_ARG_ERR_EOF)
+		}
+		let v = ((data[pos] as U64) << 8u64) | (data[pos + 1] as U64)
+		if strictCanonical && v <= 0xFFu64 {
+			return .(0u64, CBOR_ARG_ERR_NONCANONICAL)
+		}
+		return .(v, pos + 2)
+	}
+	if ai == 26u8 {
+		if rem < 4 {
+			return .(0u64, CBOR_ARG_ERR_EOF)
+		}
+		let v = ((data[pos] as U64) << 24u64) | ((data[pos + 1] as U64) << 16u64) |
+			((data[pos + 2] as U64) << 8u64) | (data[pos + 3] as U64)
+		if strictCanonical && v <= 0xFFFFu64 {
+			return .(0u64, CBOR_ARG_ERR_NONCANONICAL)
+		}
+		return .(v, pos + 4)
+	}
+	if ai == 27u8 {
+		if rem < 8 {
+			return .(0u64, CBOR_ARG_ERR_EOF)
+		}
+		let hi = ((data[pos] as U64) << 24u64) | ((data[pos + 1] as U64) << 16u64) |
+			((data[pos + 2] as U64) << 8u64) | (data[pos + 3] as U64)
+		let lo = ((data[pos + 4] as U64) << 24u64) | ((data[pos + 5] as U64) << 16u64) |
+			((data[pos + 6] as U64) << 8u64) | (data[pos + 7] as U64)
+		let v = (hi << 32u64) | lo
+		if strictCanonical && v <= 0xFFFFFFFFu64 {
+			return .(0u64, CBOR_ARG_ERR_NONCANONICAL)
+		}
+		return .(v, pos + 8)
 	}
 	.(0u64, CBOR_ARG_ERR_RESERVED)
 }
 
 @Inline
 fun ReadU16BENoGC(data: Slice[U8], pos: I64) -> U16 {
-	fixed (data) {
-		unsafe {
-			let p = data.AsPtr() + pos
-			((p[0] as U16) << 8u16) | (p[1] as U16)
-		}
-	}
+	((data[pos] as U16) << 8u16) | (data[pos + 1] as U16)
 }
 
 @Inline
 fun ReadU32BENoGC(data: Slice[U8], pos: I64) -> U32 {
-	fixed (data) {
-		unsafe {
-			let p = data.AsPtr() + pos
-			((p[0] as U32) << 24u32) | ((p[1] as U32) << 16u32) | ((p[2] as U32) << 8u32) | (p[3] as U32)
-		}
-	}
+	((data[pos] as U32) << 24u32) | ((data[pos + 1] as U32) << 16u32) |
+		((data[pos + 2] as U32) << 8u32) | (data[pos + 3] as U32)
 }
 
 @Inline
 fun ReadU64BENoGC(data: Slice[U8], pos: I64) -> U64 {
-	fixed (data) {
-		unsafe {
-			let p = data.AsPtr() + pos
-			let hi = ((p[0] as U64) << 24u64) | ((p[1] as U64) << 16u64) | ((p[2] as U64) << 8u64) | (p[3] as U64)
-			let lo = ((p[4] as U64) << 24u64) | ((p[5] as U64) << 16u64) | ((p[6] as U64) << 8u64) | (p[7] as U64)
-			(hi << 32u64) | lo
-		}
-	}
+	let hi = ((data[pos] as U64) << 24u64) | ((data[pos + 1] as U64) << 16u64) |
+		((data[pos + 2] as U64) << 8u64) | (data[pos + 3] as U64)
+	let lo = ((data[pos + 4] as U64) << 24u64) | ((data[pos + 5] as U64) << 16u64) |
+		((data[pos + 6] as U64) << 8u64) | (data[pos + 7] as U64)
+	(hi << 32u64) | lo
 }
 
 /// Encodes a CBOR `(major, arg)` header into stack buffer `buf[0..9]` and returns byte length (`1..9`).

@@ -136,18 +136,8 @@ jobs:
               for h in ffi_hits:
                   print(" ", h)
               sys.exit(1)
-          LEGACY_MISSING = {
-              "src/fast.lin": 8,
-          }
-          counts = {}
-          for m in missing:
-              f = m.split(":", 1)[0]
-              counts[f] = counts.get(f, 0) + 1
-          regress = [f"{f}: {c} > {LEGACY_MISSING.get(f, 0)}" for f, c in sorted(counts.items()) if c > LEGACY_MISSING.get(f, 0)]
-          if regress:
-              print("ERROR: new unsafe usage missing // SAFETY: comment:")
-              for r in regress:
-                  print(" ", r)
+          if missing:
+              print("ERROR: unsafe usage missing // SAFETY: comment:")
               for m in missing:
                   print(" ", m)
               sys.exit(1)
