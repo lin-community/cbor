@@ -1,7 +1,7 @@
 [package]
 name = "cbor"
-version = "0.1.3"
-lin = ">=0.22.0-rc.1"
+version = "0.1.4"
+lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin zero-dependency RFC 8949 CBOR codec with deterministic encoding, strict UTF-8 validation, and anti-bomb bounds."
 description_zh = "纯 Lin 零外部依赖 RFC 8949 CBOR 编解码库，支持确定性规范编码、严格 UTF-8 校验与防炸弹硬边界。"
