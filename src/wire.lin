@@ -1,0 +1,79 @@
+//! Shared RFC 8949 wire-level argument and IEEE 754 float decoding primitives.
+
+@Inline
+fun DecodeArgAt(data: Slice[U8], var pos: I64, ai: U8, strictCanonical: Bool) -> U64 ! CborError {
+	if ai < 24u8 {
+		return .Ok(ai as U64)
+	}
+	let res = ReadArgNoGC(data, pos, ai, strictCanonical)
+	if res.1 >= 0 {
+		pos = res.1
+		return .Ok(res.0)
+	}
+	if res.1 == CBOR_ARG_ERR_EOF {
+		return .Err(NewError(.UnexpectedEof, "cbor: truncated argument"))
+	}
+	if res.1 == CBOR_ARG_ERR_NONCANONICAL {
+		return .Err(NewError(.NonCanonical, "cbor: non-shortest integer"))
+	}
+	.Err(NewError(.InvalidHeader, "cbor: reserved additional info"))
+}
+
+fun DecodeFloat16(data: Slice[U8], var pos: I64, strictCanonical: Bool) -> F64 ! CborError {
+	if data.Len() - pos < 2 {
+		return .Err(NewError(.UnexpectedEof, "cbor: truncated float16"))
+	}
+	let bits = ReadU16BENoGC(data, pos)
+	pos += 2
+	let f = F16.FromBits(bits) as F64
+	if strictCanonical {
+		let fbits = f.ToBits()
+		let exp = (fbits >> 52u64) & 0x7FFu64
+		let frac = fbits & 0xFFFFFFFFFFFFFu64
+		if exp == 0x7FFu64 && frac != 0u64 && bits != 0x7E00u16 {
+			return .Err(NewError(.NonCanonical, "cbor: non-canonical NaN encoding"))
+		}
+	}
+	.Ok(f)
+}
+
+fun DecodeFloat32(data: Slice[U8], var pos: I64, strictCanonical: Bool) -> F64 ! CborError {
+	if data.Len() - pos < 4 {
+		return .Err(NewError(.UnexpectedEof, "cbor: truncated float32"))
+	}
+	let bits = ReadU32BENoGC(data, pos)
+	pos += 4
+	let f = F32.FromBits(bits) as F64
+	if strictCanonical {
+		let fbits = f.ToBits()
+		if (f as F16 as F64).ToBits() == fbits {
+			return .Err(NewError(.NonCanonical, "cbor: float32 should be encoded as float16"))
+		}
+		let exp = (fbits >> 52u64) & 0x7FFu64
+		let frac = fbits & 0xFFFFFFFFFFFFFu64
+		if exp == 0x7FFu64 && frac != 0u64 {
+			return .Err(NewError(.NonCanonical, "cbor: NaN should use canonical float16"))
+		}
+	}
+	.Ok(f)
+}
+
+fun DecodeFloat64(data: Slice[U8], var pos: I64, strictCanonical: Bool) -> F64 ! CborError {
+	if data.Len() - pos < 8 {
+		return .Err(NewError(.UnexpectedEof, "cbor: truncated float64"))
+	}
+	let bits = ReadU64BENoGC(data, pos)
+	pos += 8
+	let f = F64.FromBits(bits)
+	if strictCanonical {
+		let exp = (bits >> 52u64) & 0x7FFu64
+		let frac = bits & 0xFFFFFFFFFFFFFu64
+		if exp == 0x7FFu64 && frac != 0u64 {
+			return .Err(NewError(.NonCanonical, "cbor: NaN should use canonical float16"))
+		}
+		if (f as F16 as F64).ToBits() == bits || (f as F32 as F64).ToBits() == bits {
+			return .Err(NewError(.NonCanonical, "cbor: float64 should use shorter representation"))
+		}
+	}
+	.Ok(f)
+}

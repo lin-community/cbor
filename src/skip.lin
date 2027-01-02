@@ -1,0 +1,224 @@
+//! Zero-allocation RFC 8949 CBOR item skipper enforcing bounds, UTF-8, and canonical options.
+
+fun SkipDefiniteString(
+	data: Slice[U8],
+	var pos: I64,
+	ai: U8,
+	validateUtf8: Bool,
+	opts: DecodeOptions,
+) -> I64 ! CborError {
+	let u = try DecodeArgAt(data, var pos, ai, opts.strictCanonical)
+	if u > opts.maxBytes as U64 {
+		return .Err(NewError(.SizeLimitExceeded, "cbor: declared length exceeds maxBytes"))
+	}
+	let len = u as I64
+	if len > data.Len() - pos {
+		return .Err(NewError(.UnexpectedEof, "cbor: truncated string"))
+	}
+	if validateUtf8 && len > 0 && !IsValidUtf8NoGC(data[pos..pos + len]) {
+		return .Err(NewError(.InvalidUtf8, "cbor: text string contains invalid UTF-8"))
+	}
+	pos += len
+	.Ok(len)
+}
+
+fun SkipIndefiniteString(
+	data: Slice[U8],
+	var pos: I64,
+	var items: I64,
+	expectedMajor: U8,
+	opts: DecodeOptions,
+) -> Unit ! CborError {
+	if !opts.allowIndefinite {
+		return .Err(NewError(.InvalidIndefinite, "cbor: indefinite-length strings disabled"))
+	}
+	let validateUtf8 = expectedMajor == 3u8
+	var totalBytes: I64 = 0
+	for true {
+		if pos >= data.Len() {
+			return .Err(NewError(.UnexpectedEof, "cbor: unterminated indefinite string"))
+		}
+		let ib = data[pos]
+		pos += 1
+		if ib == 0xFFu8 {
+			return .Ok(.())
+		}
+		if items >= opts.maxItems {
+			return .Err(NewError(.ItemLimitExceeded, "cbor: max item count exceeded"))
+		}
+		items += 1
+		let cm = ib >> 5u8
+		let cai = ib & 0x1Fu8
+		if cm != expectedMajor || cai == 31u8 {
+			return .Err(NewError(.InvalidIndefinite, "cbor: invalid chunk inside indefinite string"))
+		}
+		let clen = try SkipDefiniteString(data, var pos, cai, validateUtf8, opts)
+		if opts.maxBytes - totalBytes < clen {
+			return .Err(NewError(.SizeLimitExceeded, "cbor: indefinite string exceeds maxBytes"))
+		}
+		totalBytes += clen
+	}
+	.Err(NewError(.InvalidIndefinite, "cbor: unreachable"))
+}
+
+fun SkipArray(
+	data: Slice[U8],
+	var pos: I64,
+	var items: I64,
+	ai: U8,
+	depth: I64,
+	opts: DecodeOptions,
+) -> Unit ! CborError {
+	if ai == 31u8 {
+		if !opts.allowIndefinite {
+			return .Err(NewError(.InvalidIndefinite, "cbor: indefinite-length arrays disabled"))
+		}
+		for true {
+			if pos >= data.Len() {
+				return .Err(NewError(.UnexpectedEof, "cbor: unexpected end of input"))
+			}
+			if data[pos] == 0xFFu8 {
+				pos += 1
+				return .Ok(.())
+			}
+			try SkipItemAt(data, var pos, var items, opts, depth + 1)
+		}
+		return .Err(NewError(.InvalidIndefinite, "cbor: unreachable"))
+	}
+	let countU = try DecodeArgAt(data, var pos, ai, opts.strictCanonical)
+	if countU > opts.maxItems as U64 {
+		return .Err(NewError(.ItemLimitExceeded, "cbor: array length exceeds maxItems"))
+	}
+	let count = countU as I64
+	if count > data.Len() - pos {
+		return .Err(NewError(.UnexpectedEof, "cbor: truncated array payload"))
+	}
+	var i: I64 = 0
+	for i < count {
+		try SkipItemAt(data, var pos, var items, opts, depth + 1)
+		i += 1
+	}
+	.Ok(.())
+}
+
+fun SkipMap(
+	data: Slice[U8],
+	var pos: I64,
+	var items: I64,
+	ai: U8,
+	depth: I64,
+	opts: DecodeOptions,
+) -> Unit ! CborError {
+	if ai == 31u8 {
+		if !opts.allowIndefinite {
+			return .Err(NewError(.InvalidIndefinite, "cbor: indefinite-length maps disabled"))
+		}
+		for true {
+			if pos >= data.Len() {
+				return .Err(NewError(.UnexpectedEof, "cbor: unexpected end of input"))
+			}
+			if data[pos] == 0xFFu8 {
+				pos += 1
+				return .Ok(.())
+			}
+			try SkipItemAt(data, var pos, var items, opts, depth + 1)
+			if pos < data.Len() && data[pos] == 0xFFu8 {
+				return .Err(NewError(.InvalidIndefinite, "cbor: odd item count in indefinite map"))
+			}
+			try SkipItemAt(data, var pos, var items, opts, depth + 1)
+		}
+		return .Err(NewError(.InvalidIndefinite, "cbor: unreachable"))
+	}
+	let countU = try DecodeArgAt(data, var pos, ai, opts.strictCanonical)
+	if countU > opts.maxItems as U64 {
+		return .Err(NewError(.ItemLimitExceeded, "cbor: map length exceeds maxItems"))
+	}
+	let count = countU as I64
+	if count > (data.Len() - pos) / 2 {
+		return .Err(NewError(.UnexpectedEof, "cbor: truncated map payload"))
+	}
+	var i: I64 = 0
+	for i < count {
+		try SkipItemAt(data, var pos, var items, opts, depth + 1)
+		try SkipItemAt(data, var pos, var items, opts, depth + 1)
+		i += 1
+	}
+	.Ok(.())
+}
+
+fun SkipSimpleOrFloat(data: Slice[U8], var pos: I64, ai: U8, opts: DecodeOptions) -> Unit ! CborError {
+	if ai >= 20u8 && ai <= 23u8 {
+		return .Ok(.())
+	}
+	if ai == 25u8 {
+		_ = try DecodeFloat16(data, var pos, opts.strictCanonical)
+		return .Ok(.())
+	}
+	if ai == 26u8 {
+		_ = try DecodeFloat32(data, var pos, opts.strictCanonical)
+		return .Ok(.())
+	}
+	if ai == 27u8 {
+		_ = try DecodeFloat64(data, var pos, opts.strictCanonical)
+		return .Ok(.())
+	}
+	if ai == 31u8 {
+		return .Err(NewError(.InvalidIndefinite, "cbor: unexpected break code"))
+	}
+	if ai >= 28u8 && ai <= 30u8 {
+		return .Err(NewError(.InvalidHeader, "cbor: reserved additional info"))
+	}
+	.Err(NewError(.InvalidSimpleValue, "cbor: unassigned simple value"))
+}
+
+fun SkipItemAt(data: Slice[U8], var pos: I64, var items: I64, opts: DecodeOptions, depth: I64) -> Unit ! CborError {
+	if depth > opts.maxDepth {
+		return .Err(NewError(.DepthLimitExceeded, "cbor: max nesting depth exceeded"))
+	}
+	if items >= opts.maxItems {
+		return .Err(NewError(.ItemLimitExceeded, "cbor: max item count exceeded"))
+	}
+	if pos >= data.Len() {
+		return .Err(NewError(.UnexpectedEof, "cbor: unexpected end of input"))
+	}
+	let ib = data[pos]
+	pos += 1
+	items += 1
+	let major = ib >> 5u8
+	let ai = ib & 0x1Fu8
+	match major {
+		0u8 => {
+			_ = try DecodeArgAt(data, var pos, ai, opts.strictCanonical)
+			.Ok(.())
+		}
+		1u8 => {
+			let u = try DecodeArgAt(data, var pos, ai, opts.strictCanonical)
+			if u > 0x7FFFFFFFFFFFFFFFu64 {
+				return .Err(NewError(.IntegerOverflow, "cbor: negative integer below -2^63"))
+			}
+			.Ok(.())
+		}
+		2u8 => {
+			if ai == 31u8 {
+				return SkipIndefiniteString(data, var pos, var items, 2u8, opts)
+			}
+			_ = try SkipDefiniteString(data, var pos, ai, false, opts)
+			.Ok(.())
+		}
+		3u8 => {
+			if ai == 31u8 {
+				return SkipIndefiniteString(data, var pos, var items, 3u8, opts)
+			}
+			_ = try SkipDefiniteString(data, var pos, ai, true, opts)
+			.Ok(.())
+		}
+		4u8 => SkipArray(data, var pos, var items, ai, depth, opts)
+		5u8 => SkipMap(data, var pos, var items, ai, depth, opts)
+		6u8 => {
+			_ = try DecodeArgAt(data, var pos, ai, opts.strictCanonical)
+			SkipItemAt(data, var pos, var items, opts, depth + 1)
+		}
+		7u8 => SkipSimpleOrFloat(data, var pos, ai, opts)
+		_ => .Err(NewError(.InvalidHeader, "cbor: invalid major type"))
+	}
+}

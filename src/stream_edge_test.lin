@@ -1,0 +1,53 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestStreamEdgeCasesAndSkipCoverage(t: ^testing.Test) {
+	// SkipValue over indefinite byte string, indefinite text string, indefinite map, tag, and floats
+	let indefBytes = HexToBytes("5f42010243030405ff")
+	var r1 = CborReader.FromSlice(indefBytes.AsSlice())
+	t.AssertOk(r1.SkipValue())
+	t.Assert(r1.IsEof())
+
+	let indefText = HexToBytes("7f657374726561646d696e67ff")
+	var r2 = CborReader.FromSlice(indefText.AsSlice())
+	t.AssertOk(r2.SkipValue())
+	t.Assert(r2.IsEof())
+
+	let indefMap = HexToBytes("bf61610161629f0203ffff")
+	var r3 = CborReader.FromSlice(indefMap.AsSlice())
+	t.AssertOk(r3.SkipValue())
+	t.Assert(r3.IsEof())
+
+	// Odd-item indefinite map rejected by SkipValue
+	let oddMap = HexToBytes("bf6161ff")
+	var rOdd = CborReader.FromSlice(oddMap.AsSlice())
+	t.Assert(IsErrKind(rOdd.SkipValue(), .InvalidIndefinite))
+
+	// Strict canonical ReadFloat rejects non-preferred float32/float64 and accepts canonical f16
+	let f16One = HexToBytes("f93c00")
+	var rfOk = CborReader.FromSliceWithOptions(f16One.AsSlice(), DecodeOptions.Deterministic())
+	t.Assert(t.AssertOk(rfOk.ReadFloat()) == 1.0)
+	t.Assert(rfOk.IsEof())
+
+	let f32One = HexToBytes("fa3f800000")
+	var rfBad = CborReader.FromSliceWithOptions(f32One.AsSlice(), DecodeOptions.Deterministic())
+	t.Assert(IsErrKind(rfBad.ReadFloat(), .NonCanonical))
+
+	let f64Raw = EncodeFloat64Raw(1.0)
+	var rf64Bad = CborReader.FromSliceWithOptions(f64Raw.AsSlice(), DecodeOptions.Deterministic())
+	t.Assert(IsErrKind(rf64Bad.ReadFloat(), .NonCanonical))
+
+	// Empty map deterministic encode/decode parity
+	let emptyMap = CborValue.Map([])
+	let emptyEnc = t.AssertOk(EncodeDeterministic(emptyMap))
+	t.Equal(BytesToHex(emptyEnc.AsSlice()), "a0")
+	let emptyDec = t.AssertOk(DecodeDeterministic(emptyEnc.AsSlice()))
+	t.Assert(ValueEquals(emptyDec, emptyMap))
+
+	// Duplicate key detection in indefinite map when rejectDuplicateMapKeys=true
+	var dupOpts = DecodeOptions.Default()
+	dupOpts.rejectDuplicateMapKeys = true
+	t.Assert(IsErrKind(DecodeWithOptions(HexToBytes("bf0100180101ff").AsSlice(), dupOpts), .DuplicateMapKey))
+}

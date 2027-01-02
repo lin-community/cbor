@@ -219,3 +219,57 @@ fun EncodeMajorArgBuf(var buf: Array[U8, 9], major: U8, arg: U64) -> I64 {
 	buf[8] = (arg & 0xFFu64) as U8
 	9
 }
+
+/// FNV-1a 64-bit byte-slice step in `@NoGC` mode (exact byte-for-byte parity with `FnvU64`).
+@Inline
+fun FnvBytesNoGC(h: U64, data: Slice[U8]) -> U64 {
+	var acc = h
+	let n = data.Len()
+	var i: I64 = 0
+	for i < n {
+		acc = (acc ^ (data[i] as U64)) * 1099511628211u64
+		i += 1
+	}
+	acc
+}
+
+/// Lexicographical byte-slice comparison in `@NoGC` mode (`-1`, `0`, or `1`).
+@Inline
+fun CompareBytesLexNoGC(a: Slice[U8], b: Slice[U8]) -> I64 {
+	let na = a.Len()
+	let nb = b.Len()
+	let n = if na < nb { na } else { nb }
+	var i: I64 = 0
+	for i < n {
+		let ba = a[i] as I64
+		let bb = b[i] as I64
+		if ba != bb {
+			return if ba < bb { -1 } else { 1 }
+		}
+		i += 1
+	}
+	if na < nb {
+		-1
+	} else if na > nb {
+		1
+	} else {
+		0
+	}
+}
+
+/// Byte-slice equality check in `@NoGC` mode.
+@Inline
+fun BytesEqualSliceNoGC(a: Slice[U8], b: Slice[U8]) -> Bool {
+	let n = a.Len()
+	if n != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		if a[i] != b[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}

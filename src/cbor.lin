@@ -1,5 +1,4 @@
-//! Pure-Lin RFC 8949 CBOR encoder and decoder with deterministic (canonical) mode,
-//! strict UTF-8 validation, IEEE 754 half/single/double float support, and anti-bomb bounds.
+//! Pure-Lin RFC 8949 CBOR value types, decode options, structural equality, hashing, and accessors.
 
 pub struct CborMapEntry {
 	pub key: CborValue
@@ -59,6 +58,7 @@ pub fun NewTag(tag: U64, item: CborValue) -> CborValue {
 }
 
 /// Checks overflow-safe remaining capacity (`total - off >= need`).
+@Inline
 fun HasBytes(total: I64, off: I64, need: I64) -> Bool {
 	if off < 0 || need < 0 || total < off {
 		return false
@@ -71,35 +71,13 @@ pub fun IsValidUtf8(data: Slice[U8]) -> Bool {
 	IsValidUtf8NoGC(data)
 }
 
-fun CompareBytesLex(a: Slice[U8], b: Slice[U8]) -> I64 {
-	let na = a.Len()
-	let nb = b.Len()
-	let n = if na < nb { na } else { nb }
-	var i: I64 = 0
-	for i < n {
-		let ba = a[i] as I64
-		let bb = b[i] as I64
-		if ba != bb {
-			return if ba < bb { -1 } else { 1 }
-		}
-		i += 1
-	}
-	if na < nb {
-		-1
-	} else if na > nb {
-		1
-	} else {
-		0
-	}
-}
-
-fun BytesEqualSlice(a: Slice[U8], b: Slice[U8]) -> Bool {
-	if a.Len() != b.Len() {
+fun ArrayEquals(aa: List[CborValue], ab: List[CborValue]) -> Bool {
+	if aa.Len() != ab.Len() {
 		return false
 	}
 	var i: I64 = 0
-	for i < a.Len() {
-		if a[i] != b[i] {
+	for i < aa.Len() {
+		if !ValueEquals(aa[i], ab[i]) {
 			return false
 		}
 		i += 1
@@ -107,677 +85,18 @@ fun BytesEqualSlice(a: Slice[U8], b: Slice[U8]) -> Bool {
 	true
 }
 
-fun SliceToStringValidated(data: Slice[U8]) -> String ! CborError {
-	if !IsValidUtf8(data) {
-		return .Err(NewError(.InvalidUtf8, "cbor: text string contains invalid UTF-8"))
+fun MapEquals(ma: List[CborMapEntry], mb: List[CborMapEntry]) -> Bool {
+	if ma.Len() != mb.Len() {
+		return false
 	}
-	.Ok(String.FromBytes(data))
-}
-
-fun ReadU16BE(data: Slice[U8], off: I64) -> U64 {
-	ReadU16BENoGC(data, off) as U64
-}
-
-fun ReadU32BE(data: Slice[U8], off: I64) -> U64 {
-	ReadU32BENoGC(data, off) as U64
-}
-
-fun ReadU64BE(data: Slice[U8], off: I64) -> U64 {
-	ReadU64BENoGC(data, off)
-}
-
-fun WriteU16BE(var out: List[U8], v: U64) {
-	out.Push(((v >> 8u64) & 0xFFu64) as U8)
-	out.Push((v & 0xFFu64) as U8)
-}
-
-fun WriteU32BE(var out: List[U8], v: U64) {
-	out.Push(((v >> 24u64) & 0xFFu64) as U8)
-	out.Push(((v >> 16u64) & 0xFFu64) as U8)
-	out.Push(((v >> 8u64) & 0xFFu64) as U8)
-	out.Push((v & 0xFFu64) as U8)
-}
-
-fun WriteU64BE(var out: List[U8], v: U64) {
-	out.Push(((v >> 56u64) & 0xFFu64) as U8)
-	out.Push(((v >> 48u64) & 0xFFu64) as U8)
-	out.Push(((v >> 40u64) & 0xFFu64) as U8)
-	out.Push(((v >> 32u64) & 0xFFu64) as U8)
-	out.Push(((v >> 24u64) & 0xFFu64) as U8)
-	out.Push(((v >> 16u64) & 0xFFu64) as U8)
-	out.Push(((v >> 8u64) & 0xFFu64) as U8)
-	out.Push((v & 0xFFu64) as U8)
-}
-
-fun WriteMajorArg(var out: List[U8], major: U8, arg: U64) {
-	if arg < 24u64 {
-		out.Push((major << 5u8) | (arg as U8))
-		return
-	}
-	var buf: Array[U8, 9] = Array.Zero()
-	let n = EncodeMajorArgBuf(var buf, major, arg)
-	out.AppendSlice(buf.AsSlice()[0..n])
-}
-
-/// Checks whether a finite/special F64 preserves its exact bit semantics when encoded as F16 or F32.
-fun WriteFloatDeterministic(var out: List[U8], v: F64) {
-	let bits64 = v.ToBits()
-	let exp64 = (bits64 >> 52u64) & 0x7FFu64
-	let frac64 = bits64 & 0xFFFFFFFFFFFFFu64
-	// RFC 8949 §4.2.1: NaN encodes deterministically as canonical quiet NaN f16 0xF97E00.
-	if exp64 == 0x7FFu64 && frac64 != 0u64 {
-		out.Push(0xF9u8)
-		out.Push(0x7Eu8)
-		out.Push(0x00u8)
-		return
-	}
-	// Check exact IEEE 754 binary16 round-trip.
-	let f16 = v as F16
-	let f16To64 = f16 as F64
-	if f16To64.ToBits() == bits64 {
-		out.Push(0xF9u8)
-		WriteU16BE(var out, f16.ToBits() as U64)
-		return
-	}
-	// Check exact IEEE 754 binary32 round-trip.
-	let f32 = v as F32
-	let f32To64 = f32 as F64
-	if f32To64.ToBits() == bits64 {
-		out.Push(0xFAu8)
-		WriteU32BE(var out, f32.ToBits() as U64)
-		return
-	}
-	out.Push(0xFBu8)
-	WriteU64BE(var out, bits64)
-}
-
-fun WriteFloatRaw64(var out: List[U8], v: F64) {
-	out.Push(0xFBu8)
-	WriteU64BE(var out, v.ToBits())
-}
-
-struct EncodedMapItem {
-	keyBytes: List[U8]
-	valBytes: List[U8]
-}
-
-fun MergeSortMapItems(var items: List[EncodedMapItem], var scratch: List[EncodedMapItem], lo: I64, hi: I64) {
-	if hi - lo <= 1 {
-		return
-	}
-	let mid = lo + (hi - lo) / 2
-	MergeSortMapItems(var items, var scratch, lo, mid)
-	MergeSortMapItems(var items, var scratch, mid, hi)
-	var i = lo
-	var j = mid
-	var k = lo
-	for i < mid && j < hi {
-		if CompareBytesLex(items[i].keyBytes.AsSlice(), items[j].keyBytes.AsSlice()) <= 0 {
-			scratch[k] = items[i]
-			i += 1
-		} else {
-			scratch[k] = items[j]
-			j += 1
+	var i: I64 = 0
+	for i < ma.Len() {
+		if !ValueEquals(ma[i].key, mb[i].key) || !ValueEquals(ma[i].val, mb[i].val) {
+			return false
 		}
-		k += 1
-	}
-	for i < mid {
-		scratch[k] = items[i]
 		i += 1
-		k += 1
 	}
-	for j < hi {
-		scratch[k] = items[j]
-		j += 1
-		k += 1
-	}
-	var p = lo
-	for p < hi {
-		items[p] = scratch[p]
-		p += 1
-	}
-}
-
-fun EncodeValueRec(
-	val: CborValue,
-	var out: List[U8],
-	deterministic: Bool,
-	depth: I64,
-	var items: I64,
-) -> Unit ! CborError {
-	if depth > MAX_CBOR_DEPTH {
-		return .Err(NewError(.DepthLimitExceeded, "cbor: encode nesting depth exceeded"))
-	}
-	if items >= MAX_CBOR_ITEMS {
-		return .Err(NewError(.ItemLimitExceeded, "cbor: encode item count exceeded"))
-	}
-	items += 1
-	match val {
-		.Unsigned(u) => WriteMajorArg(var out, 0u8, u)
-		.NegInt(i) => {
-			if i >= 0 {
-				return .Err(NewError(.IntegerOverflow, "cbor: NegInt must be strictly negative"))
-			}
-			// -1 - i safely handles i == I64.MIN (-9223372036854775808 -> 9223372036854775807u64).
-			let n = -(i + 1) as U64
-			WriteMajorArg(var out, 1u8, n)
-		}
-		.Bytes(bs) => {
-			if bs.Len() > MAX_CBOR_BYTES {
-				return .Err(NewError(.SizeLimitExceeded, "cbor: byte string exceeds MAX_CBOR_BYTES"))
-			}
-			WriteMajorArg(var out, 2u8, bs.Len() as U64)
-			out.AppendSlice(bs.AsSlice())
-		}
-		.Text(s) => {
-			let sb = s.Bytes()
-			if sb.Len() > MAX_CBOR_BYTES {
-				return .Err(NewError(.SizeLimitExceeded, "cbor: text string exceeds MAX_CBOR_BYTES"))
-			}
-			if !IsValidUtf8(sb) {
-				return .Err(NewError(.InvalidUtf8, "cbor: text string contains invalid UTF-8"))
-			}
-			WriteMajorArg(var out, 3u8, sb.Len() as U64)
-			out.AppendSlice(sb)
-		}
-		.Array(arr) => {
-			WriteMajorArg(var out, 4u8, arr.Len() as U64)
-			var i: I64 = 0
-			for i < arr.Len() {
-				try EncodeValueRec(arr[i], var out, deterministic, depth + 1, var items)
-				i += 1
-			}
-		}
-		.Map(entries) => {
-			if !deterministic {
-				WriteMajorArg(var out, 5u8, entries.Len() as U64)
-				var i: I64 = 0
-				for i < entries.Len() {
-					try EncodeValueRec(entries[i].key, var out, false, depth + 1, var items)
-					try EncodeValueRec(entries[i].val, var out, false, depth + 1, var items)
-					i += 1
-				}
-			} else {
-				var encoded = List[EncodedMapItem].WithCapacity(entries.Len())
-				var i: I64 = 0
-				for i < entries.Len() {
-					var kb = List[U8].WithCapacity(16)
-					var vb = List[U8].WithCapacity(16)
-					try EncodeValueRec(entries[i].key, var kb, true, depth + 1, var items)
-					try EncodeValueRec(entries[i].val, var vb, true, depth + 1, var items)
-					encoded.Push(EncodedMapItem{ keyBytes: kb; valBytes: vb })
-					i += 1
-				}
-				// Merge sort by RFC 8949 §4.2.1 bytewise lexicographic order of encoded keys (O(n log n)).
-				if encoded.Len() > 1 {
-					var scratch = List[EncodedMapItem].WithCapacity(encoded.Len())
-					i = 0
-					for i < encoded.Len() {
-						scratch.Push(encoded[i])
-						i += 1
-					}
-					MergeSortMapItems(var encoded, var scratch, 0, encoded.Len())
-				}
-				// Reject duplicate keys after sorting.
-				i = 1
-				for i < encoded.Len() {
-					if BytesEqualSlice(encoded[i - 1].keyBytes.AsSlice(), encoded[i].keyBytes.AsSlice()) {
-						return .Err(NewError(.DuplicateMapKey, "cbor: duplicate map key in deterministic encode"))
-					}
-					i += 1
-				}
-				WriteMajorArg(var out, 5u8, encoded.Len() as U64)
-				i = 0
-				for i < encoded.Len() {
-					out.AppendSlice(encoded[i].keyBytes.AsSlice())
-					out.AppendSlice(encoded[i].valBytes.AsSlice())
-					i += 1
-				}
-			}
-		}
-		.Tag(tag, inner) => {
-			WriteMajorArg(var out, 6u8, tag)
-			try EncodeValueRec(*inner, var out, deterministic, depth + 1, var items)
-		}
-		.Bool(b) => out.Push(if b { 0xF5u8 } else { 0xF4u8 })
-		.Null => out.Push(0xF6u8)
-		.Undefined => out.Push(0xF7u8)
-		.Float(f) => {
-			if deterministic {
-				WriteFloatDeterministic(var out, f)
-			} else {
-				// Shortest-form by default too for compact RFC 8949 wire output.
-				WriteFloatDeterministic(var out, f)
-			}
-		}
-	}
-	if out.Len() > MAX_CBOR_BYTES {
-		return .Err(NewError(.SizeLimitExceeded, "cbor: encoded output exceeds MAX_CBOR_BYTES"))
-	}
-	.Ok(.())
-}
-
-/// Encodes `val` into `out` using shortest-form RFC 8949 integer/float encoding.
-pub fun EncodeInto(val: CborValue, var out: List[U8]) -> Unit ! CborError {
-	var items: I64 = 0
-	EncodeValueRec(val, var out, false, 0, var items)
-}
-
-/// Encodes `val` into a new byte list using shortest-form RFC 8949 encoding.
-pub fun Encode(val: CborValue) -> List[U8] ! CborError {
-	var out = List[U8].WithCapacity(256)
-	var items: I64 = 0
-	try EncodeValueRec(val, var out, false, 0, var items)
-	.Ok(out)
-}
-
-/// Encodes `val` into `out` using RFC 8949 §4.2.1 Core Deterministic Encoding.
-pub fun EncodeDeterministicInto(val: CborValue, var out: List[U8]) -> Unit ! CborError {
-	var items: I64 = 0
-	EncodeValueRec(val, var out, true, 0, var items)
-}
-
-/// Encodes `val` using RFC 8949 §4.2.1 Core Deterministic Encoding
-/// (shortest ints/floats + bytewise lexicographically sorted unique map keys).
-pub fun EncodeDeterministic(val: CborValue) -> List[U8] ! CborError {
-	var out = List[U8].WithCapacity(64)
-	var items: I64 = 0
-	try EncodeValueRec(val, var out, true, 0, var items)
-	.Ok(out)
-}
-
-/// Encodes `val` with explicit non-compact 64-bit IEEE 754 float (for non-canonical test fixtures).
-pub fun EncodeFloat64Raw(val: F64) -> List[U8] {
-	var out = List[U8].WithCapacity(9)
-	WriteFloatRaw64(var out, val)
-	out
-}
-
-struct Decoder {
-	data: Slice[U8]
-	pos: I64
-	items: I64
-	opts: DecodeOptions
-}
-
-def Decoder {
-	fun ReadArg(var self, ai: U8) -> U64 ! CborError {
-		let res = ReadArgNoGC(self.data, self.pos, ai, self.opts.strictCanonical)
-		if res.1 >= 0 {
-			self.pos = res.1
-			return .Ok(res.0)
-		}
-		if res.1 == CBOR_ARG_ERR_EOF {
-			return .Err(NewError(.UnexpectedEof, "cbor: truncated argument"))
-		}
-		if res.1 == CBOR_ARG_ERR_NONCANONICAL {
-			return .Err(NewError(.NonCanonical, "cbor: non-shortest integer"))
-		}
-		.Err(NewError(.InvalidHeader, "cbor: reserved additional info"))
-	}
-
-	fun ReadLengthBounded(var self, ai: U8) -> I64 ! CborError {
-		let u = try self.ReadArg(ai)
-		if u > self.opts.maxBytes as U64 {
-			return .Err(NewError(.SizeLimitExceeded, "cbor: declared length exceeds maxBytes"))
-		}
-		.Ok(u as I64)
-	}
-
-	fun DecodeBytesSlice(var self, len: I64) -> List[U8] ! CborError {
-		if !HasBytes(self.data.Len(), self.pos, len) {
-			return .Err(NewError(.UnexpectedEof, "cbor: truncated byte string"))
-		}
-		let out = List[U8].WithCapacity(len)
-		out.AppendSlice(self.data[self.pos..self.pos + len])
-		self.pos += len
-		.Ok(out)
-	}
-
-	fun DecodeIndefiniteBytes(var self, expectedMajor: U8) -> List[U8] ! CborError {
-		if !self.opts.allowIndefinite {
-			return .Err(NewError(.InvalidIndefinite, "cbor: indefinite-length strings disabled"))
-		}
-		let acc = List[U8].WithCapacity(32)
-		let total = self.data.Len()
-		for true {
-			if !HasBytes(total, self.pos, 1) {
-				return .Err(NewError(.UnexpectedEof, "cbor: unterminated indefinite string"))
-			}
-			let ib = self.data[self.pos]
-			self.pos += 1
-			if ib == 0xFFu8 {
-				return .Ok(acc)
-			}
-			if self.items >= self.opts.maxItems {
-				return .Err(NewError(.ItemLimitExceeded, "cbor: indefinite string chunk count exceeds maxItems"))
-			}
-			self.items += 1
-			let cm = ib >> 5u8
-			let cai = ib & 0x1Fu8
-			if cm != expectedMajor || cai == 31u8 {
-				return .Err(NewError(.InvalidIndefinite, "cbor: invalid chunk inside indefinite string"))
-			}
-			let clen = try self.ReadLengthBounded(cai)
-			if acc.Len() > self.opts.maxBytes || self.opts.maxBytes - acc.Len() < clen {
-				return .Err(NewError(.SizeLimitExceeded, "cbor: indefinite string exceeds maxBytes"))
-			}
-			if !HasBytes(total, self.pos, clen) {
-				return .Err(NewError(.UnexpectedEof, "cbor: truncated chunk in indefinite string"))
-			}
-			let chunk = self.data[self.pos..self.pos + clen]
-			if expectedMajor == 3u8 && !IsValidUtf8(chunk) {
-				return .Err(NewError(.InvalidUtf8, "cbor: invalid UTF-8 chunk in indefinite text"))
-			}
-			acc.AppendSlice(chunk)
-			self.pos += clen
-		}
-		.Err(NewError(.InvalidIndefinite, "cbor: unreachable"))
-	}
-
-	fun DecodeItem(var self, depth: I64) -> CborValue ! CborError {
-		if depth > self.opts.maxDepth {
-			return .Err(NewError(.DepthLimitExceeded, "cbor: max nesting depth exceeded"))
-		}
-		if self.items >= self.opts.maxItems {
-			return .Err(NewError(.ItemLimitExceeded, "cbor: max item count exceeded"))
-		}
-		if !HasBytes(self.data.Len(), self.pos, 1) {
-			return .Err(NewError(.UnexpectedEof, "cbor: unexpected end of input"))
-		}
-		let ib = self.data[self.pos]
-		self.pos += 1
-		self.items += 1
-		let major = ib >> 5u8
-		let ai = ib & 0x1Fu8
-		match major {
-			0u8 => {
-				let u = try self.ReadArg(ai)
-				.Ok(.Unsigned(u))
-			}
-			1u8 => {
-				let u = try self.ReadArg(ai)
-				if u > 0x7FFFFFFFFFFFFFFFu64 {
-					return .Err(NewError(.IntegerOverflow, "cbor: negative integer below -2^63"))
-				}
-				.Ok(.NegInt(-(u as I64) - 1))
-			}
-			2u8 => {
-				if ai == 31u8 {
-					let bs = try self.DecodeIndefiniteBytes(2u8)
-					return .Ok(.Bytes(bs))
-				}
-				let len = try self.ReadLengthBounded(ai)
-				let bs = try self.DecodeBytesSlice(len)
-				.Ok(.Bytes(bs))
-			}
-			3u8 => {
-				if ai == 31u8 {
-					let bs = try self.DecodeIndefiniteBytes(3u8)
-					return .Ok(.Text(String.FromBytes(bs.AsSlice())))
-				}
-				let len = try self.ReadLengthBounded(ai)
-				if !HasBytes(self.data.Len(), self.pos, len) {
-					return .Err(NewError(.UnexpectedEof, "cbor: truncated text string"))
-				}
-				let s = try SliceToStringValidated(self.data[self.pos..self.pos + len])
-				self.pos += len
-				.Ok(.Text(s))
-			}
-			4u8 => {
-				if ai == 31u8 {
-					if !self.opts.allowIndefinite {
-						return .Err(NewError(.InvalidIndefinite, "cbor: indefinite-length arrays disabled"))
-					}
-					let arr = List[CborValue].WithCapacity(8)
-					for true {
-						if !HasBytes(self.data.Len(), self.pos, 1) {
-							return .Err(NewError(.UnexpectedEof, "cbor: unterminated indefinite array"))
-						}
-						if self.data[self.pos] == 0xFFu8 {
-							self.pos += 1
-							return .Ok(.Array(arr))
-						}
-						arr.Push(try self.DecodeItem(depth + 1))
-					}
-					return .Err(NewError(.InvalidIndefinite, "cbor: unreachable"))
-				}
-				let countU = try self.ReadArg(ai)
-				if countU > self.opts.maxItems as U64 {
-					return .Err(NewError(.ItemLimitExceeded, "cbor: array length exceeds maxItems"))
-				}
-				let count = countU as I64
-				if self.opts.maxItems - self.items < count {
-					return .Err(NewError(.ItemLimitExceeded, "cbor: array length exceeds remaining item budget"))
-				}
-				if count > self.data.Len() - self.pos {
-					return .Err(NewError(.UnexpectedEof, "cbor: truncated array payload"))
-				}
-				let capHint = if count < 256 { count } else { 256 }
-				let arr = List[CborValue].WithCapacity(capHint)
-				var i: I64 = 0
-				for i < count {
-					arr.Push(try self.DecodeItem(depth + 1))
-					i += 1
-				}
-				.Ok(.Array(arr))
-			}
-			5u8 => {
-				let checkKeys = self.opts.strictCanonical || self.opts.rejectDuplicateMapKeys
-				if ai == 31u8 {
-					if !self.opts.allowIndefinite {
-						return .Err(NewError(.InvalidIndefinite, "cbor: indefinite-length maps disabled"))
-					}
-					let entries = List[CborMapEntry].WithCapacity(8)
-					let seenKeys = List[Slice[U8]].WithCapacity(if checkKeys { 8 } else { 0 })
-					for true {
-						if !HasBytes(self.data.Len(), self.pos, 1) {
-							return .Err(NewError(.UnexpectedEof, "cbor: unterminated indefinite map"))
-						}
-						if self.data[self.pos] == 0xFFu8 {
-							self.pos += 1
-							return .Ok(.Map(entries))
-						}
-						let keyStart = self.pos
-						let k = try self.DecodeItem(depth + 1)
-						let keySlice = self.data[keyStart..self.pos]
-						if checkKeys {
-							try CheckMapKeyOrderAndDup(
-								seenKeys.AsSlice(),
-								entries.AsSlice(),
-								keySlice,
-								k,
-								self.opts.strictCanonical,
-							)
-							seenKeys.Push(keySlice)
-						}
-						let v = try self.DecodeItem(depth + 1)
-						entries.Push(CborMapEntry{ key: k; val: v })
-					}
-					return .Err(NewError(.InvalidIndefinite, "cbor: unreachable"))
-				}
-				let countU = try self.ReadArg(ai)
-				if countU > self.opts.maxItems as U64 {
-					return .Err(NewError(.ItemLimitExceeded, "cbor: map length exceeds maxItems"))
-				}
-				let count = countU as I64
-				if (self.opts.maxItems - self.items) / 2 < count {
-					return .Err(NewError(.ItemLimitExceeded, "cbor: map length exceeds remaining item budget"))
-				}
-				if count > (self.data.Len() - self.pos) / 2 {
-					return .Err(NewError(.UnexpectedEof, "cbor: truncated map payload"))
-				}
-				let capHint = if count < 256 { count } else { 256 }
-				let entries = List[CborMapEntry].WithCapacity(capHint)
-				let seenKeys = List[Slice[U8]].WithCapacity(if checkKeys { capHint } else { 0 })
-				var i: I64 = 0
-				for i < count {
-					let keyStart = self.pos
-					let k = try self.DecodeItem(depth + 1)
-					let keySlice = self.data[keyStart..self.pos]
-					if checkKeys {
-						try CheckMapKeyOrderAndDup(
-							seenKeys.AsSlice(),
-							entries.AsSlice(),
-							keySlice,
-							k,
-							self.opts.strictCanonical,
-						)
-						seenKeys.Push(keySlice)
-					}
-					let v = try self.DecodeItem(depth + 1)
-					entries.Push(CborMapEntry{ key: k; val: v })
-					i += 1
-				}
-				.Ok(.Map(entries))
-			}
-			6u8 => {
-				let tag = try self.ReadArg(ai)
-				let inner = try self.DecodeItem(depth + 1)
-				.Ok(.Tag(tag, box inner))
-			}
-			7u8 => {
-				if ai == 20u8 {
-					.Ok(.Bool(false))
-				} else if ai == 21u8 {
-					.Ok(.Bool(true))
-				} else if ai == 22u8 {
-					.Ok(.Null)
-				} else if ai == 23u8 {
-					.Ok(.Undefined)
-				} else if ai == 24u8 {
-					if !HasBytes(self.data.Len(), self.pos, 1) {
-						return .Err(NewError(.UnexpectedEof, "cbor: truncated simple value"))
-					}
-					let sv = self.data[self.pos]
-					self.pos += 1
-					if sv < 32u8 {
-						return .Err(NewError(.InvalidSimpleValue, "cbor: simple value < 32 must not use 1-byte encoding"))
-					}
-					.Err(NewError(.InvalidSimpleValue, "cbor: unassigned simple value"))
-				} else if ai == 25u8 {
-					if !HasBytes(self.data.Len(), self.pos, 2) {
-						return .Err(NewError(.UnexpectedEof, "cbor: truncated float16"))
-					}
-					let bits = ReadU16BE(self.data, self.pos) as U16
-					self.pos += 2
-					let f = F16.FromBits(bits) as F64
-					if self.opts.strictCanonical {
-						let fbits = f.ToBits()
-						let exp = (fbits >> 52u64) & 0x7FFu64
-						let frac = fbits & 0xFFFFFFFFFFFFFu64
-						if exp == 0x7FFu64 && frac != 0u64 && bits != 0x7E00u16 {
-							return .Err(NewError(.NonCanonical, "cbor: non-canonical NaN encoding"))
-						}
-					}
-					.Ok(.Float(f))
-				} else if ai == 26u8 {
-					if !HasBytes(self.data.Len(), self.pos, 4) {
-						return .Err(NewError(.UnexpectedEof, "cbor: truncated float32"))
-					}
-					let bits = ReadU32BE(self.data, self.pos) as U32
-					self.pos += 4
-					let f = F32.FromBits(bits) as F64
-					if self.opts.strictCanonical {
-						let f16 = f as F16
-						if (f16 as F64).ToBits() == f.ToBits() {
-							return .Err(NewError(.NonCanonical, "cbor: float32 should be encoded as float16"))
-						}
-						let fbits = f.ToBits()
-						let exp = (fbits >> 52u64) & 0x7FFu64
-						let frac = fbits & 0xFFFFFFFFFFFFFu64
-						if exp == 0x7FFu64 && frac != 0u64 {
-							return .Err(NewError(.NonCanonical, "cbor: NaN should use canonical float16"))
-						}
-					}
-					.Ok(.Float(f))
-				} else if ai == 27u8 {
-					if !HasBytes(self.data.Len(), self.pos, 8) {
-						return .Err(NewError(.UnexpectedEof, "cbor: truncated float64"))
-					}
-					let bits = ReadU64BE(self.data, self.pos)
-					self.pos += 8
-					let f = F64.FromBits(bits)
-					if self.opts.strictCanonical {
-						let exp = (bits >> 52u64) & 0x7FFu64
-						let frac = bits & 0xFFFFFFFFFFFFFu64
-						if exp == 0x7FFu64 && frac != 0u64 {
-							return .Err(NewError(.NonCanonical, "cbor: NaN should use canonical float16"))
-						}
-						if (f as F16 as F64).ToBits() == bits || (f as F32 as F64).ToBits() == bits {
-							return .Err(NewError(.NonCanonical, "cbor: float64 should use shorter representation"))
-						}
-					}
-					.Ok(.Float(f))
-				} else if ai == 28u8 || ai == 29u8 || ai == 30u8 {
-					.Err(NewError(.InvalidHeader, "cbor: reserved additional info"))
-				} else if ai == 31u8 {
-					.Err(NewError(.InvalidIndefinite, "cbor: unexpected break code"))
-				} else {
-					.Err(NewError(.InvalidSimpleValue, "cbor: unassigned simple value"))
-				}
-			}
-			_ => .Err(NewError(.InvalidHeader, "cbor: invalid major type"))
-		}
-	}
-}
-
-fun CheckMapKeyOrderAndDup(
-	seen: Slice[Slice[U8]],
-	entries: Slice[CborMapEntry],
-	keySlice: Slice[U8],
-	keyVal: CborValue,
-	strictSorted: Bool,
-) -> Unit ! CborError {
-	if strictSorted && seen.Len() > 0 {
-		let cmp = CompareBytesLex(seen[seen.Len() - 1], keySlice)
-		if cmp == 0 {
-			return .Err(NewError(.DuplicateMapKey, "cbor: duplicate map key"))
-		}
-		if cmp > 0 {
-			return .Err(NewError(.UnsortedMapKey, "cbor: map keys are not canonically sorted"))
-		}
-	} else {
-		var i: I64 = 0
-		for i < seen.Len() {
-			if BytesEqualSlice(seen[i], keySlice) || ValueEquals(entries[i].key, keyVal) {
-				return .Err(NewError(.DuplicateMapKey, "cbor: duplicate map key"))
-			}
-			i += 1
-		}
-	}
-	.Ok(.())
-}
-
-/// Decodes a single CBOR value using `opts`, rejecting trailing bytes.
-pub fun DecodeWithOptions(data: Slice[U8], opts: DecodeOptions) -> CborValue ! CborError {
-	if opts.maxDepth <= 0 || opts.maxItems <= 0 || opts.maxBytes < 0 {
-		return .Err(NewError(.InvalidConfig, "cbor: invalid decode options"))
-	}
-	if data.Len() > opts.maxBytes {
-		return .Err(NewError(.SizeLimitExceeded, "cbor: input exceeds maxBytes"))
-	}
-	var dec = Decoder{
-		data: data
-		pos: 0
-		items: 0
-		opts: opts
-	}
-	let val = try dec.DecodeItem(0)
-	if dec.pos != data.Len() {
-		return .Err(NewError(.TrailingBytes, "cbor: unexpected trailing bytes"))
-	}
-	.Ok(val)
-}
-
-/// Decodes a single CBOR value with default safety limits, rejecting trailing bytes.
-pub fun Decode(data: Slice[U8]) -> CborValue ! CborError {
-	DecodeWithOptions(data, DecodeOptions.Default())
-}
-
-/// Decodes a single CBOR value enforcing RFC 8949 §4.2.1 Core Deterministic rules.
-pub fun DecodeDeterministic(data: Slice[U8]) -> CborValue ! CborError {
-	DecodeWithOptions(data, DecodeOptions.Deterministic())
+	true
 }
 
 /// Structural equality for `CborValue` (compares floats by IEEE 754 bit pattern).
@@ -792,7 +111,7 @@ pub fun ValueEquals(a: CborValue, b: CborValue) -> Bool {
 			_ => false
 		}
 		.Bytes(ba) => match b {
-			.Bytes(bb) => BytesEqualSlice(ba.AsSlice(), bb.AsSlice())
+			.Bytes(bb) => BytesEqualSliceNoGC(ba.AsSlice(), bb.AsSlice())
 			_ => false
 		}
 		.Text(sa) => match b {
@@ -800,35 +119,11 @@ pub fun ValueEquals(a: CborValue, b: CborValue) -> Bool {
 			_ => false
 		}
 		.Array(aa) => match b {
-			.Array(ab) => {
-				if aa.Len() != ab.Len() {
-					return false
-				}
-				var i: I64 = 0
-				for i < aa.Len() {
-					if !ValueEquals(aa[i], ab[i]) {
-						return false
-					}
-					i += 1
-				}
-				true
-			}
+			.Array(ab) => ArrayEquals(aa, ab)
 			_ => false
 		}
 		.Map(ma) => match b {
-			.Map(mb) => {
-				if ma.Len() != mb.Len() {
-					return false
-				}
-				var i: I64 = 0
-				for i < ma.Len() {
-					if !ValueEquals(ma[i].key, mb[i].key) || !ValueEquals(ma[i].val, mb[i].val) {
-						return false
-					}
-					i += 1
-				}
-				true
-			}
+			.Map(mb) => MapEquals(ma, mb)
 			_ => false
 		}
 		.Tag(ta, va) => match b {
@@ -854,6 +149,7 @@ pub fun ValueEquals(a: CborValue, b: CborValue) -> Bool {
 	}
 }
 
+@Inline
 fun FnvU64(h: U64, v: U64) -> U64 {
 	(h ^ v) * 1099511628211u64
 }
@@ -872,21 +168,13 @@ fun CborHashRec(val: CborValue, h: U64) -> U64 {
 		.Bytes(bs) => {
 			acc = FnvU64(acc, 2u64)
 			acc = FnvU64(acc, bs.Len() as U64)
-			var i: I64 = 0
-			for i < bs.Len() {
-				acc = FnvU64(acc, bs[i] as U64)
-				i += 1
-			}
+			acc = FnvBytesNoGC(acc, bs.AsSlice())
 		}
 		.Text(s) => {
 			let bs = s.Bytes()
 			acc = FnvU64(acc, 3u64)
 			acc = FnvU64(acc, bs.Len() as U64)
-			var i: I64 = 0
-			for i < bs.Len() {
-				acc = FnvU64(acc, bs[i] as U64)
-				i += 1
-			}
+			acc = FnvBytesNoGC(acc, bs)
 		}
 		.Array(arr) => {
 			acc = FnvU64(acc, 4u64)
@@ -928,6 +216,20 @@ pub fun CborHash64(val: CborValue) -> U64 {
 	CborHashRec(val, 14695981039346656037u64)
 }
 
+fun MatchIntKey(entryKey: CborValue, key: I64) -> Bool {
+	if key >= 0 {
+		match entryKey {
+			.Unsigned(u) => u == key as U64
+			_ => false
+		}
+	} else {
+		match entryKey {
+			.NegInt(neg) => neg == key
+			_ => false
+		}
+	}
+}
+
 /// Looks up a text key in a `CborValue.Map`.
 pub fun MapGetText(val: CborValue, key: String) -> ?CborValue {
 	match val {
@@ -956,24 +258,8 @@ pub fun MapGetInt(val: CborValue, key: I64) -> ?CborValue {
 		.Map(entries) => {
 			var i: I64 = 0
 			for i < entries.Len() {
-				if key >= 0 {
-					match entries[i].key {
-						.Unsigned(u) => {
-							if u == key as U64 {
-								return .Some(entries[i].val)
-							}
-						}
-						_ => {}
-					}
-				} else {
-					match entries[i].key {
-						.NegInt(neg) => {
-							if neg == key {
-								return .Some(entries[i].val)
-							}
-						}
-						_ => {}
-					}
+				if MatchIntKey(entries[i].key, key) {
+					return .Some(entries[i].val)
 				}
 				i += 1
 			}

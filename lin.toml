@@ -1,6 +1,6 @@
 [package]
 name = "cbor"
-version = "0.1.4"
+version = "0.1.5"
 lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin zero-dependency RFC 8949 CBOR codec with deterministic encoding, strict UTF-8 validation, and anti-bomb bounds."

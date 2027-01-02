@@ -1,0 +1,310 @@
+//! RFC 8949 CBOR encoder with Core Deterministic Encoding (§4.2.1) and shortest-form floats.
+
+fun WriteU16BE(var out: List[U8], v: U64) {
+	out.Push(((v >> 8u64) & 0xFFu64) as U8)
+	out.Push((v & 0xFFu64) as U8)
+}
+
+fun WriteU32BE(var out: List[U8], v: U64) {
+	out.Push(((v >> 24u64) & 0xFFu64) as U8)
+	out.Push(((v >> 16u64) & 0xFFu64) as U8)
+	out.Push(((v >> 8u64) & 0xFFu64) as U8)
+	out.Push((v & 0xFFu64) as U8)
+}
+
+fun WriteU64BE(var out: List[U8], v: U64) {
+	out.Push(((v >> 56u64) & 0xFFu64) as U8)
+	out.Push(((v >> 48u64) & 0xFFu64) as U8)
+	out.Push(((v >> 40u64) & 0xFFu64) as U8)
+	out.Push(((v >> 32u64) & 0xFFu64) as U8)
+	out.Push(((v >> 24u64) & 0xFFu64) as U8)
+	out.Push(((v >> 16u64) & 0xFFu64) as U8)
+	out.Push(((v >> 8u64) & 0xFFu64) as U8)
+	out.Push((v & 0xFFu64) as U8)
+}
+
+@Inline
+fun WriteMajorArg(var out: List[U8], major: U8, arg: U64) {
+	let prefix = major << 5u8
+	if arg < 24u64 {
+		out.Push(prefix | (arg as U8))
+		return
+	}
+	if arg <= 0xFFu64 {
+		out.Push(prefix | 24u8)
+		out.Push(arg as U8)
+		return
+	}
+	if arg <= 0xFFFFu64 {
+		out.Push(prefix | 25u8)
+		out.Push(((arg >> 8u64) & 0xFFu64) as U8)
+		out.Push((arg & 0xFFu64) as U8)
+		return
+	}
+	var buf: Array[U8, 9] = Array.Zero()
+	let n = EncodeMajorArgBuf(var buf, major, arg)
+	out.AppendSlice(buf.AsSlice()[0..n])
+}
+
+/// Checks whether a finite/special F64 preserves its exact bit semantics when encoded as F16 or F32.
+fun WriteFloatDeterministic(var out: List[U8], v: F64) {
+	let bits64 = v.ToBits()
+	let exp64 = (bits64 >> 52u64) & 0x7FFu64
+	let frac64 = bits64 & 0xFFFFFFFFFFFFFu64
+	// RFC 8949 §4.2.1: NaN encodes deterministically as canonical quiet NaN f16 0xF97E00.
+	if exp64 == 0x7FFu64 && frac64 != 0u64 {
+		out.Push(0xF9u8)
+		out.Push(0x7Eu8)
+		out.Push(0x00u8)
+		return
+	}
+	let f16 = v as F16
+	if (f16 as F64).ToBits() == bits64 {
+		out.Push(0xF9u8)
+		WriteU16BE(var out, f16.ToBits() as U64)
+		return
+	}
+	let f32 = v as F32
+	if (f32 as F64).ToBits() == bits64 {
+		out.Push(0xFAu8)
+		WriteU32BE(var out, f32.ToBits() as U64)
+		return
+	}
+	out.Push(0xFBu8)
+	WriteU64BE(var out, bits64)
+}
+
+fun WriteFloatRaw64(var out: List[U8], v: F64) {
+	out.Push(0xFBu8)
+	WriteU64BE(var out, v.ToBits())
+}
+
+struct EncodedMapItem {
+	keyBytes: List[U8]
+	valBytes: List[U8]
+}
+
+fun MergeSortMapItems(var items: List[EncodedMapItem], var scratch: List[EncodedMapItem], lo: I64, hi: I64) {
+	if hi - lo <= 1 {
+		return
+	}
+	let mid = lo + (hi - lo) / 2
+	MergeSortMapItems(var items, var scratch, lo, mid)
+	MergeSortMapItems(var items, var scratch, mid, hi)
+	var i = lo
+	var j = mid
+	var k = lo
+	for i < mid && j < hi {
+		if CompareBytesLexNoGC(items[i].keyBytes.AsSlice(), items[j].keyBytes.AsSlice()) <= 0 {
+			scratch[k] = items[i]
+			i += 1
+		} else {
+			scratch[k] = items[j]
+			j += 1
+		}
+		k += 1
+	}
+	for i < mid {
+		scratch[k] = items[i]
+		i += 1
+		k += 1
+	}
+	for j < hi {
+		scratch[k] = items[j]
+		j += 1
+		k += 1
+	}
+	var p = lo
+	for p < hi {
+		items[p] = scratch[p]
+		p += 1
+	}
+}
+
+fun EncodeMapDefault(entries: List[CborMapEntry], var out: List[U8], depth: I64, var items: I64) -> Unit ! CborError {
+	WriteMajorArg(var out, 5u8, entries.Len() as U64)
+	var i: I64 = 0
+	for i < entries.Len() {
+		try EncodeValueRec(entries[i].key, var out, false, depth + 1, var items)
+		try EncodeValueRec(entries[i].val, var out, false, depth + 1, var items)
+		i += 1
+	}
+	.Ok(.())
+}
+
+fun EncodeMapDeterministic(
+	entries: List[CborMapEntry],
+	var out: List[U8],
+	depth: I64,
+	var items: I64,
+) -> Unit ! CborError {
+	let n = entries.Len()
+	if n == 0 {
+		out.Push(0xA0u8)
+		return .Ok(.())
+	}
+	var encoded = List[EncodedMapItem].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		var kb = List[U8].WithCapacity(16)
+		var vb = List[U8].WithCapacity(16)
+		try EncodeValueRec(entries[i].key, var kb, true, depth + 1, var items)
+		try EncodeValueRec(entries[i].val, var vb, true, depth + 1, var items)
+		encoded.Push(EncodedMapItem{ keyBytes: kb; valBytes: vb })
+		i += 1
+	}
+	// Merge sort by RFC 8949 §4.2.1 bytewise lexicographic order of encoded keys (O(n log n)).
+	if n > 1 {
+		var scratch = List[EncodedMapItem].WithCapacity(n)
+		i = 0
+		for i < n {
+			scratch.Push(encoded[i])
+			i += 1
+		}
+		MergeSortMapItems(var encoded, var scratch, 0, n)
+	}
+	// Reject duplicate keys after sorting.
+	i = 1
+	for i < n {
+		if BytesEqualSliceNoGC(encoded[i - 1].keyBytes.AsSlice(), encoded[i].keyBytes.AsSlice()) {
+			return .Err(NewError(.DuplicateMapKey, "cbor: duplicate map key in deterministic encode"))
+		}
+		i += 1
+	}
+	WriteMajorArg(var out, 5u8, n as U64)
+	i = 0
+	for i < n {
+		out.AppendSlice(encoded[i].keyBytes.AsSlice())
+		out.AppendSlice(encoded[i].valBytes.AsSlice())
+		i += 1
+	}
+	.Ok(.())
+}
+
+fun EncodeValueRec(
+	val: CborValue,
+	var out: List[U8],
+	deterministic: Bool,
+	depth: I64,
+	var items: I64,
+) -> Unit ! CborError {
+	if depth > MAX_CBOR_DEPTH {
+		return .Err(NewError(.DepthLimitExceeded, "cbor: encode nesting depth exceeded"))
+	}
+	if items >= MAX_CBOR_ITEMS {
+		return .Err(NewError(.ItemLimitExceeded, "cbor: encode item count exceeded"))
+	}
+	items += 1
+	match val {
+		.Unsigned(u) => WriteMajorArg(var out, 0u8, u)
+		.NegInt(i) => {
+			if i >= 0 {
+				return .Err(NewError(.IntegerOverflow, "cbor: NegInt must be strictly negative"))
+			}
+			// -1 - i safely handles i == I64.MIN (-9223372036854775808 -> 9223372036854775807u64).
+			WriteMajorArg(var out, 1u8, -(i + 1) as U64)
+		}
+		.Bytes(bs) => {
+			if bs.Len() > MAX_CBOR_BYTES {
+				return .Err(NewError(.SizeLimitExceeded, "cbor: byte string exceeds MAX_CBOR_BYTES"))
+			}
+			WriteMajorArg(var out, 2u8, bs.Len() as U64)
+			if bs.Len() > 0 {
+				out.AppendSlice(bs.AsSlice())
+			}
+		}
+		.Text(s) => {
+			let sb = s.Bytes()
+			if sb.Len() > MAX_CBOR_BYTES {
+				return .Err(NewError(.SizeLimitExceeded, "cbor: text string exceeds MAX_CBOR_BYTES"))
+			}
+			if sb.Len() > 0 && !IsValidUtf8NoGC(sb) {
+				return .Err(NewError(.InvalidUtf8, "cbor: text string contains invalid UTF-8"))
+			}
+			WriteMajorArg(var out, 3u8, sb.Len() as U64)
+			if sb.Len() > 0 {
+				out.AppendSlice(sb)
+			}
+		}
+		.Array(arr) => {
+			WriteMajorArg(var out, 4u8, arr.Len() as U64)
+			var i: I64 = 0
+			for i < arr.Len() {
+				try EncodeValueRec(arr[i], var out, deterministic, depth + 1, var items)
+				i += 1
+			}
+		}
+		.Map(entries) => {
+			if deterministic {
+				try EncodeMapDeterministic(entries, var out, depth, var items)
+			} else {
+				try EncodeMapDefault(entries, var out, depth, var items)
+			}
+		}
+		.Tag(tag, inner) => {
+			WriteMajorArg(var out, 6u8, tag)
+			try EncodeValueRec(*inner, var out, deterministic, depth + 1, var items)
+		}
+		.Bool(b) => out.Push(if b { 0xF5u8 } else { 0xF4u8 })
+		.Null => out.Push(0xF6u8)
+		.Undefined => out.Push(0xF7u8)
+		.Float(f) => WriteFloatDeterministic(var out, f)
+	}
+	if out.Len() > MAX_CBOR_BYTES {
+		return .Err(NewError(.SizeLimitExceeded, "cbor: encoded output exceeds MAX_CBOR_BYTES"))
+	}
+	.Ok(.())
+}
+
+fun EstimateEncodedCap(val: CborValue) -> I64 {
+	let est = match val {
+		.Map(entries) => entries.Len() * 16 + 16
+		.Array(arr) => arr.Len() * 8 + 16
+		.Bytes(bs) => bs.Len() + 16
+		.Text(s) => s.Bytes().Len() + 16
+		_ => 64
+	}
+	if est < 64 {
+		64
+	} else if est > 4096 {
+		4096
+	} else {
+		est
+	}
+}
+
+/// Encodes `val` into `out` using shortest-form RFC 8949 integer/float encoding.
+pub fun EncodeInto(val: CborValue, var out: List[U8]) -> Unit ! CborError {
+	var items: I64 = 0
+	EncodeValueRec(val, var out, false, 0, var items)
+}
+
+/// Encodes `val` into a new byte list using shortest-form RFC 8949 encoding.
+pub fun Encode(val: CborValue) -> List[U8] ! CborError {
+	var out = List[U8].WithCapacity(EstimateEncodedCap(val))
+	var items: I64 = 0
+	try EncodeValueRec(val, var out, false, 0, var items)
+	.Ok(out)
+}
+
+/// Encodes `val` into `out` using RFC 8949 §4.2.1 Core Deterministic Encoding.
+pub fun EncodeDeterministicInto(val: CborValue, var out: List[U8]) -> Unit ! CborError {
+	var items: I64 = 0
+	EncodeValueRec(val, var out, true, 0, var items)
+}
+
+/// Encodes `val` using RFC 8949 §4.2.1 Core Deterministic Encoding
+/// (shortest ints/floats + bytewise lexicographically sorted unique map keys).
+pub fun EncodeDeterministic(val: CborValue) -> List[U8] ! CborError {
+	var out = List[U8].WithCapacity(EstimateEncodedCap(val))
+	var items: I64 = 0
+	try EncodeValueRec(val, var out, true, 0, var items)
+	.Ok(out)
+}
+
+/// Encodes `val` with explicit non-compact 64-bit IEEE 754 float (for non-canonical test fixtures).
+pub fun EncodeFloat64Raw(val: F64) -> List[U8] {
+	var out = List[U8].WithCapacity(9)
+	WriteFloatRaw64(var out, val)
+	out
+}
